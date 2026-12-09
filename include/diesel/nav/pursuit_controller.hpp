@@ -36,6 +36,26 @@ struct PursuitParams {
     /// 速度变化率上限（m/s²），用于限幅，防甩。
     double max_accel{6.0};
 
+    /// 底盘是不是**差速**（非全向）：差速车没有横向自由度，指令里不许出现 `vy`。
+    ///
+    /// 打开后控制器把「想横着挪多少」折算成转向：横向越大，前向越慢
+    /// （前向 = 速度 × cos 航向差，超过 90° 就不许再往前冲），同时给出 `omega`。
+    /// 默认关闭——本仓原设计（含全部历史实测数字）都是全向底盘口径，关掉才不改变旧行为。
+    /// `rmul_2027.yaml` 里按实车打开。
+    bool differential_drive{false};
+
+    /// 用 Stanley 控制器代替纯追踪（2026-12-02）。
+    ///
+    /// 纯追踪只看「前方一个点」，横向偏差要靠前视点慢慢拽回来；实测在拐角会切内圈 0.2~0.5 m。
+    /// Stanley 显式分两项：**航向误差**（车头对不齐路径切线）+ **横向偏差**（车离线多远），
+    /// 后者用 `atan(k·e/v)` 折算成转向，直道上也会主动往回走。
+    /// @note 低速时 atan(k·e/v) 会发散，分母取 `max(v, stanley_speed_floor)`。
+    bool stanley{false};
+    /// 横向偏差的增益 k（米 → 弧度）。越大回流越急，太大在直道上会摆。
+    double stanley_gain{0.8};
+    /// 折算横向项时的速度下限（m/s）：越小越灵敏，太小会抖。
+    double stanley_speed_floor{0.30};
+
     /// 到点减速：距终点该距离内开始线性降速。
     double approach_scaling_dist{1.0};
     /// 到点减速时的最低速度（米/秒）。
@@ -108,6 +128,9 @@ class PursuitController : public LocalController {
     }
 
   private:
+    /// Stanley 控制：显式同时修正航向与横向偏差（差速车：vy 恒 0）。
+    NavError compute_stanley(const Pose2& pose, const Path& path, double dt,
+                             VelocityCommand* out);
     PursuitParams params_{};
     double lookahead_scale_{1.0};
     VelocityCommand last_command_{};

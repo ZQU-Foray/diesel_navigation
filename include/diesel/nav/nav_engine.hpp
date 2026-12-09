@@ -77,6 +77,13 @@ class NavEngine {
     NavEngine() = default;
     NavEngine(const AstarParams& planner_params, const PursuitParams& controller_params);
 
+    /// 外部路径模式（2026-12-02）：直接跟一条已经算好的路径，不走自己的规划。
+    ///
+    /// 用途：把「规划」交给更擅长的东西（例如 nav2 的 SmacPlanner，按方壳 + SE2 搜），
+    /// 本引擎只负责「跟线 + 判到达 + 偏离/停滞处理」。终点取路径最后一点。
+    /// @param path 至少两个点；少于两个点直接忽略
+    void set_external_path(const Path& path);
+
     /// 设目标并立刻规划一次。
     /// @return 规划成功返回 `kNone`；失败返回原因，此时状态为 `kFailed`。
     NavError set_goal(const CostmapView& map, const NavGoal& goal, const Pose2& pose);
@@ -124,6 +131,14 @@ class NavEngine {
 
     /// 重新规划；成功则更新 `path_` 并回到 `kFollowing`。
     NavError replan(const CostmapView& map, const Pose2& pose);
+
+    /// 窄区入口对齐（2026-12-02）：接近隧道口时先把车头摆正，再往里开。
+    ///
+    /// 差速车只有行进中的弧线转弯可用，而 A\* 给的线常从墙角直插洞口：车带着 20° 的歪
+    /// 进隧道，方壳的角一路磨墙（实测 31~47 帧压墙、最深插进 1.6 cm）。这里在离入口
+    /// 2.5 m 内、航向差 > 15° 时只转不走，θ ≤ 5° 再正常跟。只对差速底盘生效。
+    /// @return true 表示本周期已被它接管
+    bool align_before_narrow(const Pose2& pose, VelocityCommand* out);
 
     /// 把外部地图拷一份，并按车体半径膨胀成"安全层"：规划与自检都在它上面做。
     void build_safe_map(const CostmapView& map);

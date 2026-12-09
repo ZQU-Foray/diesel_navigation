@@ -80,6 +80,15 @@ pursuit.curvature_forward_dist: 0.7
 pursuit.stop_tolerance: 0.15
 # 到点后要不要把车头对到路径末端朝向（全向底盘默认 false）。
 pursuit.align_heading_at_goal: false
+# 底盘是不是差速（非全向）。差速车没有横向自由度：打开后控制器把横向分量折成转向，
+# 前向按 cos(航向差) 打折，`vy` 恒为 0。默认 false（历史实测数字全是全向口径）。
+# 哨兵按实车是差速的，在 rmul_2027.yaml 里打开。
+pursuit.differential_drive: false
+# Stanley 控制器（2026-12-02）：打开后不用纯追踪，改为显式修正航向 + 横向偏差。
+# 纯追踪在拐角会切内圈 0.2~0.5 m；Stanley 的横向项会主动把车拽回线上。
+pursuit.stanley: false
+pursuit.stanley_gain: 0.8
+pursuit.stanley_speed_floor: 0.30
 pursuit.heading_gain: 2.0
 pursuit.max_omega: 2.0
 pursuit.heading_tolerance: 0.05

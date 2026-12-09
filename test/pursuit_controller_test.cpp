@@ -222,6 +222,83 @@ void test_heading_alignment_at_goal() {
     check(std::fabs(command.omega) > 1e-6, "align: omega is produced when heading off");
 }
 
+/// 差速底盘：横向需求必须折成转向，指令里不许出现 vy。
+///
+/// 场景：车在原地朝 +x，但前视点在正侧方（+y）。全向底盘会直接给 vy；
+/// 差速底盘只能「先摆正车头」，所以要看到 vy == 0、omega 明显不为 0，
+/// 而且前向速度被 cos 折掉。
+void test_differential_folds_lateral_into_turn() {
+    diesel::nav::PursuitParams omni;
+    diesel::nav::PursuitController omni_controller(omni);
+
+    diesel::nav::PursuitParams diff = omni;
+    diff.differential_drive = true;
+    diesel::nav::PursuitController diff_controller(diff);
+
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{0.0, 0.0, 1.5707963});
+    path.push_back(diesel::nav::Pose2{0.0, 2.0, 1.5707963});
+    const diesel::nav::Pose2 pose{0.0, 0.0, 0.0};
+
+    diesel::nav::VelocityCommand omni_cmd;
+    diesel::nav::VelocityCommand diff_cmd;
+    check(omni_controller.compute(pose, path, 0.05, &omni_cmd) == diesel::nav::NavError::kNone,
+          "diff: omni ok");
+    check(diff_controller.compute(pose, path, 0.05, &diff_cmd) == diesel::nav::NavError::kNone,
+          "diff: diff ok");
+
+    check(std::fabs(omni_cmd.vy) > 1e-3, "diff: omni still uses lateral velocity");
+    check(std::fabs(diff_cmd.vy) < 1e-9, "diff: lateral velocity is zeroed");
+    check(diff_cmd.omega > 1e-3, "diff: turn command is produced");
+    check(std::fabs(diff_cmd.vx) < std::hypot(omni_cmd.vx, omni_cmd.vy) + 1e-9,
+          "diff: forward speed is discounted by cos(heading error)");
+    check(diff_cmd.omega <= diff.max_omega + 1e-9, "diff: omega respects max_omega");
+}
+
+/// 指令必须是**车体系**量：车头歪着走直线，修正方向也要跟着车头走。
+///
+/// 场景：路径沿 +x 铺在 y=0，车就在路径上，但车头已经偏了 +45°。
+/// 正确做法是往右下修（omega < 0）；如果拿世界系方向当车体系发，
+/// atan2(vy, vx) 会算成 0°，omega ≈ 0，车就顶着 45° 一路斜着冲出去。
+/// 2026-12-02 实跑就是这样：隧道之后航向 -13°~-45° 的斜段一路画圈、切内圈 0.5~1.0 m。
+void test_command_is_in_body_frame() {
+    diesel::nav::PursuitParams omni;
+    diesel::nav::PursuitController omni_controller(omni);
+
+    diesel::nav::PursuitParams diff = omni;
+    diff.differential_drive = true;
+    diesel::nav::PursuitController diff_controller(diff);
+
+    diesel::nav::Path path;
+    for (int i = 0; i <= 40; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0});
+    }
+    const diesel::nav::Pose2 pose{0.2, 0.0, 0.7853982}; // 车头 +45°
+
+    diesel::nav::VelocityCommand omni_cmd;
+    diesel::nav::VelocityCommand diff_cmd;
+    check(omni_controller.compute(pose, path, 0.05, &omni_cmd) == diesel::nav::NavError::kNone,
+          "body frame: omni ok");
+    check(diff_controller.compute(pose, path, 0.05, &diff_cmd) == diesel::nav::NavError::kNone,
+          "body frame: diff ok");
+
+    check(omni_cmd.vy < -1e-3, "body frame: omni vy is negative in the car frame");
+    check(diff_cmd.omega < -0.5, "body frame: diff turns right when yaw is left of the path");
+
+    // 车头正对路径时两种底盘都该是「直着走」：差速不给 omega、全向没有 vy。
+    // 注意要换新控制器：同一个实例还带着上一帧的 last_command_，变化率限幅
+    // 会把上一帧的横向速度慢慢放掉，这里测的就不是"对齐时的需求"了。
+    diesel::nav::PursuitController omni_fresh(omni);
+    diesel::nav::PursuitController diff_fresh(diff);
+    const diesel::nav::Pose2 straight{0.2, 0.0, 0.0};
+    diesel::nav::VelocityCommand omni_straight;
+    diesel::nav::VelocityCommand diff_straight;
+    omni_fresh.compute(straight, path, 0.05, &omni_straight);
+    diff_fresh.compute(straight, path, 0.05, &diff_straight);
+    check(std::fabs(omni_straight.vy) < 1e-6, "body frame: no lateral demand when aligned");
+    check(std::fabs(diff_straight.omega) < 1e-6, "body frame: no turn when aligned");
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +311,8 @@ int main() {
     test_straight_line_has_no_curvature();
     test_goal_stop_respects_rate_limit();
     test_heading_alignment_at_goal();
+    test_differential_folds_lateral_into_turn();
+    test_command_is_in_body_frame();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

@@ -67,6 +67,25 @@ void test_parse_overrides_numbers_and_bools() {
     check(params.engine.deviation_replan_dist == 0.50, "untouched key keeps default");
 }
 
+/// 差速开关：`pursuit.differential_drive` 能读、默认关、值不合法要报错。
+void test_differential_drive_key() {
+    diesel::nav::NavParams params;
+    std::string error;
+    check(params.pursuit.differential_drive == false, "differential_drive defaults off");
+
+    check(diesel::nav::parse_params_text("pursuit.differential_drive: true\n", &params, &error,
+                                        "<test>"),
+          "differential_drive parses");
+    check(params.pursuit.differential_drive == true, "differential_drive set to true");
+
+    diesel::nav::NavParams broken;
+    std::string broken_error;
+    check(!diesel::nav::parse_params_text("pursuit.differential_drive: maybe\n", &broken,
+                                         &broken_error, "<test>"),
+          "differential_drive rejects bad value");
+    check(!broken_error.empty(), "differential_drive reports error text");
+}
+
 /// 两级：先 shared，再 robot——robot 只覆盖它写到的键。
 void test_two_level_override() {
     diesel::nav::NavParams params;
@@ -150,6 +169,7 @@ void test_repo_config_files_load() {
 int main() {
     test_defaults_match_struct_defaults();
     test_parse_overrides_numbers_and_bools();
+    test_differential_drive_key();
     test_two_level_override();
     test_unknown_key_is_error();
     test_bad_number_is_error();

@@ -201,6 +201,18 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "pursuit.align_heading_at_goal") {
         return read_number(key, value, &p.pursuit.align_heading_at_goal, parse_bool, ctx);
     }
+    if (key == "pursuit.differential_drive") {
+        return read_number(key, value, &p.pursuit.differential_drive, parse_bool, ctx);
+    }
+    if (key == "pursuit.stanley") {
+        return read_number(key, value, &p.pursuit.stanley, parse_bool, ctx);
+    }
+    if (key == "pursuit.stanley_gain") {
+        return read_number(key, value, &p.pursuit.stanley_gain, parse_double, ctx);
+    }
+    if (key == "pursuit.stanley_speed_floor") {
+        return read_number(key, value, &p.pursuit.stanley_speed_floor, parse_double, ctx);
+    }
     if (key == "pursuit.heading_gain") {
         return read_number(key, value, &p.pursuit.heading_gain, parse_double, ctx);
     }

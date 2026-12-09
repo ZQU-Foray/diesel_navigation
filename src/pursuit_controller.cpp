@@ -127,6 +127,81 @@ void PursuitController::reset() {
     has_last_ = false;
 }
 
+NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path, double dt,
+                                            VelocityCommand* out) {
+    // 1) 找路径上离车最近的线段，投影出「最近点 + 切线方向」
+    double best_dist = 1e9;
+    Vec2 closest{};
+    double tangent = pose.yaw;
+    for (size_t i = 1; i < path.size(); ++i) {
+        const Vec2 a{path[i - 1].x, path[i - 1].y};
+        const Vec2 b{path[i].x, path[i].y};
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double len2 = dx * dx + dy * dy;
+        if (len2 < 1e-12) {
+            continue;
+        }
+        double t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
+        t = clamp(t, 0.0, 1.0);
+        const Vec2 p{a.x + dx * t, a.y + dy * t};
+        const double d = std::hypot(pose.x - p.x, pose.y - p.y);
+        if (d < best_dist) {
+            best_dist = d;
+            closest = p;
+            tangent = std::atan2(dy, dx);
+        }
+    }
+
+    // 2) 横向偏差（带符号：车在路径左侧为正）
+    const double nx = -std::sin(tangent);
+    const double ny = std::cos(tangent);
+    const double cross_track = (pose.x - closest.x) * nx + (pose.y - closest.y) * ny;
+
+    // 3) 航向误差
+    const double heading_error = normalize_angle(tangent - pose.yaw);
+
+    // 4) 期望速度：到点减速 + 曲率降速 + 变化率限幅
+    const Vec2 goal{path.back().x, path.back().y};
+    const double goal_distance = std::hypot(goal.x - pose.x, goal.y - pose.y);
+    double speed = params_.max_linear;
+    if (params_.approach_scaling_dist > 1e-6 && goal_distance < params_.approach_scaling_dist) {
+        const double ratio = goal_distance / params_.approach_scaling_dist;
+        speed =
+            params_.min_approach_speed + (params_.max_linear - params_.min_approach_speed) * ratio;
+    }
+    const double curvature =
+        estimate_curvature(path, Vec2{pose.x, pose.y}, params_.curvature_forward_dist);
+    if (curvature > params_.curvature_min) {
+        const double span = std::max(1e-6, params_.curvature_max - params_.curvature_min);
+        const double ratio = clamp((curvature - params_.curvature_min) / span, 0.0, 1.0);
+        speed *= 1.0 - ratio * (1.0 - params_.reduction_ratio_at_high_curvature);
+    }
+    const double last_speed = std::hypot(last_command_.vx, last_command_.vy);
+    const double max_delta = params_.max_accel * dt;
+    if (speed > last_speed + max_delta) {
+        speed = last_speed + max_delta;
+    } else if (speed < last_speed - max_delta) {
+        speed = last_speed - max_delta;
+    }
+
+    // 5) Stanley 转向律（低速分母加下限，防发散）
+    const double v_floor = std::max(params_.stanley_speed_floor, 1e-3);
+    const double cross_term = std::atan2(params_.stanley_gain * cross_track, v_floor);
+    const double omega = clamp(params_.heading_gain * heading_error + cross_term,
+                               -params_.max_omega, params_.max_omega);
+
+    VelocityCommand command{};
+    command.vx = speed;
+    command.vy = 0.0;
+    command.omega = omega;
+    last_command_ = command;
+    last_scale_ = 1.0;
+    has_last_ = true;
+    *out = command;
+    return NavError::kNone;
+}
+
 NavError PursuitController::compute(const Pose2& pose, const Path& path, double dt,
                                     VelocityCommand* out) {
     if (out == nullptr) {
@@ -177,6 +252,11 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
         has_last_ = true;
         *out = stop;
         return NavError::kNone;
+    }
+
+    // Stanley 模式：显式修正航向 + 横向偏差（2026-12-02）。
+    if (params_.stanley) {
+        return compute_stanley(pose, path, dt, out);
     }
 
     // 先算曲率：它同时决定「前视缩多少」和「速度降多少」。
@@ -233,6 +313,19 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
     desired.vx = dx / norm * params_.max_linear * last_scale_;
     desired.vy = dy / norm * params_.max_linear * last_scale_;
 
+    // 4.5) 世界系 → 车体系。`cmd_vel` 的线速度是车体系量，上面算出的是世界系方向；
+    //      不转这一下，车头一歪指令就整条歪（2026-12-02 实测：隧道后 -13°~-45° 的
+    //      斜段一路画圈、切内圈 0.5~1.0 m，隧道口还会蹭墙）。
+    //      旋转不改变模长，所以下面第 5、6 步的限速仍然成立。
+    {
+        const double c = std::cos(pose.yaw);
+        const double s = std::sin(pose.yaw);
+        const double bx = c * desired.vx + s * desired.vy;
+        const double by = -s * desired.vx + c * desired.vy;
+        desired.vx = bx;
+        desired.vy = by;
+    }
+
     // 5) 变化率限幅：按**矢量差**限，不是按轴——按轴限会让斜向的加速度放大到 sqrt(2) 倍。
     {
         // 第一帧也限：从零速开始，不能一上来就给满速（物理上叫冲出去）。
@@ -253,6 +346,24 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
         const double k = params_.max_linear / magnitude;
         desired.vx *= k;
         desired.vy *= k;
+    }
+
+    // 6.5) 差速底盘：把横向分量折成转向。
+    //
+    // 差速车只有前向 + 自转两个自由度，`vy` 发出去没人接（仿真里 DiffDrive、
+    // 实车上差速底盘都是这么丢的）。这里把「想横着挪」翻成「先把车头摆过去」：
+    //   - 前向速度按 cos(航向差) 打折，越横越慢，正侧向时直接停住只转；
+    //   - 航向差超过 90° 时 cos 为负，取 0，不许倒着冲。
+    // 于是路径还是一样跟，只是靠转向而不是平移去纠偏。
+    if (params_.differential_drive) {
+        const double speed = std::hypot(desired.vx, desired.vy);
+        // 4.5 已经转成车体系，所以这里 atan2 出来的就是"车头 → 前视点"的夹角。
+        const double heading_error = std::atan2(desired.vy, desired.vx);
+        const double forward = speed * std::max(0.0, std::cos(heading_error));
+        desired.vx = forward;
+        desired.vy = 0.0;
+        desired.omega =
+            clamp(heading_error * params_.heading_gain, -params_.max_omega, params_.max_omega);
     }
 
     last_command_ = desired;

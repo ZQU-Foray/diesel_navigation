@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 namespace diesel {
@@ -39,6 +40,73 @@ double normalize_angle(double a) {
 }
 
 } // namespace
+
+bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
+    // 只对差速底盘做：全向车不需要这个动作。
+    if (!controller_.params().differential_drive || preferred_regions_.empty() ||
+        path_.size() < 2) {
+        return false;
+    }
+    const Vec2 here{pose.x, pose.y};
+    // 车已经在隧道里了：交给控制器，别再让它转身（否则会在洞里打转）。
+    for (const RectRegion& region : preferred_regions_) {
+        if (region.contains(here)) {
+            return false;
+        }
+    }
+    // 路径上第一个落在隧道区域里的点 = 入口
+    const Pose2* entry = nullptr;
+    for (const Pose2& point : path_) {
+        for (const RectRegion& region : preferred_regions_) {
+            if (region.contains(Vec2{point.x, point.y})) {
+                entry = &point;
+                break;
+            }
+        }
+        if (entry != nullptr) {
+            break;
+        }
+    }
+    if (entry == nullptr) {
+        return false;  // 这条路径不进隧道
+    }
+    const double distance = std::hypot(entry->x - here.x, entry->y - here.y);
+    if (distance > 3.5 || distance < 0.5) {
+        return false;  // 还远；或太近、没有转身的余地
+    }
+    // 通道走向：入口后面那个路径点的方向（比拿车的位置猜符号稳）
+    const Pose2* next = nullptr;
+    for (size_t i = 0; i + 1 < path_.size(); ++i) {
+        if (&path_[i] == entry) {
+            next = &path_[i + 1];
+            break;
+        }
+    }
+    if (next == nullptr) {
+        return false;
+    }
+    double axis_x = next->x - entry->x;
+    double axis_y = next->y - entry->y;
+    const double axis_len = std::hypot(axis_x, axis_y);
+    if (axis_len < 1e-6) {
+        return false;
+    }
+    axis_x /= axis_len;
+    axis_y /= axis_len;
+    const double target_yaw = std::atan2(axis_y, axis_x);
+    const double error = normalize_angle(target_yaw - pose.yaw);
+    constexpr double kEnterRad = 12.0 * 3.14159265358979323846 / 180.0;
+    constexpr double kExitRad = 5.0 * 3.14159265358979323846 / 180.0;
+    if (std::fabs(error) < kEnterRad) {
+        return false;  // 误差不大（含已对正的情况），正常跟就行，别抖
+    }
+    const double gain = controller_.params().heading_gain;
+    const double limit = controller_.params().max_omega;
+    *out = VelocityCommand{0.0, 0.0, std::max(-limit, std::min(limit, error * gain))};
+    last_error_ = NavError::kNone;
+    (void)kExitRad;
+    return true;
+}
 
 void NavEngine::build_safe_map(const CostmapView& map) {
     std::string error;
@@ -186,6 +254,26 @@ void NavEngine::reset() {
     best_goal_distance_ = 0.0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;
+}
+
+void NavEngine::set_external_path(const Path& path) {
+    if (path.size() < 2) {
+        last_error_ = NavError::kNoPath;
+        status_ = NavStatus::kFailed;
+        return;
+    }
+    path_ = path;
+    goal_.pose = path.back();
+    goal_.require_heading = false;
+    goal_.xy_tolerance = 0.20;
+    controller_.reset();
+    status_ = NavStatus::kFollowing;
+    last_error_ = NavError::kNone;
+    replans_ = 0;
+    stall_timer_s_ = 0.0;
+    const Pose2 start = path.front();
+    best_goal_distance_ = std::hypot(goal_.pose.x - start.x, goal_.pose.y - start.y);
+    has_baseline_ = true;
 }
 
 NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const Pose2& pose) {
@@ -354,6 +442,11 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         return NavError::kNone;
     }
 
+    // 1.5) 进窄区前先摆正车头（差速车专用；接管了就直接返回）。
+    if (align_before_narrow(pose, out)) {
+        return NavError::kNone;
+    }
+
     // 2) 偏离路径太远 → 重规划（贴着旧路径硬走只会越走越偏）。
     if (path_.size() >= 2 && distance_to_path(pose) > options_.deviation_replan_dist) {
         const NavError error = replan(map, pose);
@@ -439,7 +532,16 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
             }
             if (best_dir.x != 0.0 || best_dir.y != 0.0) {
                 const double speed = controller_.params().max_linear * 0.3;
-                *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
+                if (controller_.params().differential_drive) {
+                    // 差速底盘没有横向自由度：把「退」投影到车头方向，投影为负就倒车。
+                    // 原实现直接发 vx/vy，差速车会把 vy 丢掉——侧向那次等于没动。
+                    const double along = best_dir.x * std::cos(pose.yaw) +
+                                         best_dir.y * std::sin(pose.yaw);
+                    const double vx = (std::fabs(along) > 0.2) ? speed * along : -speed * 0.6;
+                    *out = VelocityCommand{vx, 0.0, 0.0};
+                } else {
+                    *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
+                }
                 last_error_ = NavError::kNone;
                 return NavError::kNone;
             }
