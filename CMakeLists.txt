@@ -189,7 +189,8 @@ if(rclcpp_FOUND AND geometry_msgs_FOUND AND nav_msgs_FOUND)
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ros)
     target_compile_definitions(nav_node_acceptance_test PRIVATE
       DIESEL_NAV_WITH_DIAGNOSTICS=1
-      DIESEL_NAV_WITH_LOCALIZATION_ROS=1)
+      DIESEL_NAV_WITH_LOCALIZATION_ROS=1
+      DIESEL_NAV_MAP_YAML="${CMAKE_CURRENT_SOURCE_DIR}/maps/rmul_2027/rmul_2027.yaml")
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(nav_node_acceptance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()

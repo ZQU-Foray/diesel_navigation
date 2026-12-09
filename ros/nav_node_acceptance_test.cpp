@@ -39,6 +39,7 @@
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/qos.hpp"
 
+#include "diesel/nav/grid_map.hpp"
 #include "nav_node.hpp"
 
 namespace {
@@ -87,24 +88,16 @@ class FakeWorld : public rclcpp::Node {
             });
     }
 
-    void publish_map() {
-        nav_msgs::msg::OccupancyGrid grid;
-        grid.header.frame_id = "map";
-        grid.header.stamp = now();
-        grid.info.resolution = 0.05;
-        grid.info.width = 400;
-        grid.info.height = 400;
-        grid.info.origin.position.x = -10.0;
-        grid.info.origin.position.y = -10.0;
-        grid.info.origin.orientation.w = 1.0;
-        grid.data.assign(static_cast<size_t>(grid.info.width) * grid.info.height, 0);
+    void publish_map(const nav_msgs::msg::OccupancyGrid& grid) {
         map_pub_->publish(grid);
     }
 
-    void publish_odom() {
+    void publish_odom(double x, double y) {
         nav_msgs::msg::Odometry odom;
         odom.header.frame_id = "odom";
         odom.header.stamp = now();
+        odom.pose.pose.position.x = x;
+        odom.pose.pose.position.y = y;
         odom.pose.pose.orientation.w = 1.0;
         odom_pub_->publish(odom);
     }
@@ -120,11 +113,12 @@ class FakeWorld : public rclcpp::Node {
         state_pub_->publish(state);
     }
 
-    void publish_goal(const std::string& frame, double x) {
+    void publish_goal(const std::string& frame, double x, double y) {
         geometry_msgs::msg::PoseStamped goal;
         goal.header.frame_id = frame;
         goal.header.stamp = now();
         goal.pose.position.x = x;
+        goal.pose.position.y = y;
         goal.pose.orientation.w = 1.0;
         goal_pub_->publish(goal);
     }
@@ -167,7 +161,7 @@ class Pump {
         auto next_tick = steady_clock::now();
         while (steady_clock::now() < end) {
             if (odom_on) {
-                world_.publish_odom();
+                world_.publish_odom(x, y);
                 world_.publish_state(pose_valid);
             }
             exec_.spin_some();
@@ -176,9 +170,17 @@ class Pump {
         }
     }
 
+    /// 机器人在哪（喂给 odom 的位姿）。
+    void set_pose(double px, double py) {
+        x = px;
+        y = py;
+    }
+
   private:
     FakeWorld& world_;
     rclcpp::executors::SingleThreadedExecutor& exec_;
+    double x{0.0};
+    double y{0.0};
 };
 
 } // namespace
@@ -186,25 +188,122 @@ class Pump {
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
 
+    // 用**真图**跑：本仓 maps/rmul_2027/rmul_2027.yaml（RMUL 2027 场地，CI 里也是这张）。
+    const std::string map_yaml = argc > 1 ? std::string(argv[1]) : std::string(DIESEL_NAV_MAP_YAML);
+    diesel::nav::GridMap local_map;
+    std::string map_error;
+    if (!local_map.load_from_yaml(map_yaml, &map_error)) {
+        std::printf("地图加载失败（%s）：%s\n", map_yaml.c_str(), map_error.c_str());
+        return 1;
+    }
+
+    nav_msgs::msg::OccupancyGrid grid;
+    grid.header.frame_id = "map";
+    grid.info.resolution = local_map.resolution();
+    grid.info.width = local_map.width();
+    grid.info.height = local_map.height();
+    grid.info.origin.position.x = local_map.origin().x;
+    grid.info.origin.position.y = local_map.origin().y;
+    grid.info.origin.orientation.w = 1.0;
+    grid.data.resize(static_cast<size_t>(grid.info.width) * static_cast<size_t>(grid.info.height));
+    const int map_w = static_cast<int>(grid.info.width);
+    const int map_h = static_cast<int>(grid.info.height);
+    for (int iy = 0; iy < map_h; ++iy) {
+        for (int ix = 0; ix < map_w; ++ix) {
+            const uint8_t cost = local_map.cost_at(ix, iy);
+            const size_t index = static_cast<size_t>(iy) * static_cast<size_t>(grid.info.width) +
+                                 static_cast<size_t>(ix);
+            grid.data[index] = cost == diesel::nav::kCostLethal
+                                   ? 100
+                                   : (cost == diesel::nav::kCostUnknown ? -1 : 0);
+        }
+    }
+
+    // 起点：图里第一个**带净空**的自由格（车壳 0.593 m，膨胀后贴墙会直接判"起点被压"）；
+    // 终点：从起点沿 8 个方向走直线，取最远的连续自由点（保证有直连路径）。
+    auto free_disc = [&local_map](double x, double y, double radius) {
+        for (int k = 0; k < 16; ++k) {
+            const double angle = k * M_PI / 8.0;
+            for (double r = 0.05; r <= radius; r += 0.05) {
+                int px = 0;
+                int py = 0;
+                if (!local_map.world_to_grid(
+                        diesel::nav::Vec2{x + std::cos(angle) * r, y + std::sin(angle) * r}, &px,
+                        &py) ||
+                    local_map.cost_at(px, py) != diesel::nav::kCostFree) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    diesel::nav::Vec2 start{};
+    bool have_start = false;
+    for (int iy = 0; iy < map_h && !have_start; ++iy) {
+        for (int ix = 0; ix < map_w && !have_start; ++ix) {
+            if (local_map.cost_at(ix, iy) != diesel::nav::kCostFree) {
+                continue;
+            }
+            diesel::nav::Vec2 cell{};
+            if (!local_map.grid_to_world(ix, iy, &cell)) {
+                continue;
+            }
+            if (free_disc(cell.x, cell.y, 0.40)) {
+                start = cell;
+                have_start = true;
+            }
+        }
+    }
+    if (!have_start) {
+        std::printf("地图里找不到自由格\n");
+        return 1;
+    }
+    diesel::nav::Vec2 goal = start;
+    for (int direction = 0; direction < 8; ++direction) {
+        const double angle = direction * M_PI / 4.0;
+        diesel::nav::Vec2 candidate = start;
+        for (double step = 0.1; step <= 3.0; step += 0.05) {
+            const diesel::nav::Vec2 probe{start.x + std::cos(angle) * step,
+                                          start.y + std::sin(angle) * step};
+            int px = 0;
+            int py = 0;
+            if (!local_map.world_to_grid(probe, &px, &py) ||
+                local_map.cost_at(px, py) != diesel::nav::kCostFree) {
+                break;
+            }
+            candidate = probe;
+        }
+        if (std::hypot(candidate.x - start.x, candidate.y - start.y) >
+                std::hypot(goal.x - start.x, goal.y - start.y) &&
+            free_disc(candidate.x, candidate.y, 0.35)) {
+            goal = candidate;
+        }
+    }
+    std::printf("地图：%d x %d，%.3f m/格；起点 (%.2f, %.2f) → 终点 (%.2f, %.2f)\n",
+                grid.info.width, grid.info.height, grid.info.resolution, start.x, start.y, goal.x,
+                goal.y);
+
     auto nav = std::make_shared<diesel::nav::NavNode>();
     auto world = std::make_shared<FakeWorld>();
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(nav);
     exec.add_node(world);
     Pump pump(*world, exec);
+    pump.set_pose(start.x, start.y);
 
-    world->publish_map();
+    world->publish_map(grid);
     pump.run(1.0);
 
     // B：frame_id 错的目标必须被拒，且不产生运动。
-    world->publish_goal("odom", 5.0);
+    world->publish_goal("odom", goal.x, goal.y);
     pump.run(0.8);
     check(world->last_speed() <= 1e-3, "B frame_id=odom 的目标被拒（没有运动）",
           "speed=" + std::to_string(world->last_speed()));
 
     // C：map 系目标被接受 → 出非零速度。
-    world->publish_goal("map", 2.0);
-    pump.run(1.5);
+    world->publish_goal("map", goal.x, goal.y);
+    pump.run(2.0);
     check(world->last_speed() > 1e-3, "C frame_id=map 的目标被接受并产生运动",
           "speed=" + std::to_string(world->last_speed()));
 
@@ -238,7 +337,7 @@ int main(int argc, char** argv) {
     double zero_after_d = -1.0;
     const auto deadline_d = steady_clock::now() + std::chrono::milliseconds(2000);
     while (steady_clock::now() < deadline_d) {
-        world->publish_odom();
+        world->publish_odom(start.x, start.y);
         world->publish_state(false);
         exec.spin_some();
         if (steady_clock::now() - invalid_at > milliseconds(50) && world->last_speed() <= 1e-3) {
