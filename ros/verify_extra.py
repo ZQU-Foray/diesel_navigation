@@ -7,30 +7,39 @@
 """
 
 import math
+import os
 import subprocess
 import sys
 import time
 
 import rclpy
+from diagnostic_msgs.msg import DiagnosticStatus
+from diesel_localization_ros.msg import (
+    DynamicObstacle,
+    DynamicObstacleArray,
+    LocalizationState,
+)
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from diagnostic_msgs.msg import DiagnosticStatus
-from diesel_localization_ros.msg import DynamicObstacle, DynamicObstacleArray, LocalizationState
 
-import os
-
-NODE_BIN = os.environ.get("NAV_NODE_BIN", "install/diesel_navigation/lib/diesel_navigation/nav_node")
+NODE_BIN = os.environ.get(
+    "NAV_NODE_BIN", "install/diesel_navigation/lib/diesel_navigation/nav_node"
+)
 WS_SETUP = os.environ.get("NAV_WS_SETUP", os.path.expanduser("~/ws/install/setup.bash"))
-SOURCE = ("source /opt/ros/humble/setup.bash && source " + WS_SETUP + " && "
-          "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp")
+SOURCE = (
+    "source /opt/ros/humble/setup.bash && source " + WS_SETUP + " && "
+    "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp"
+)
 LOG_PATH = "/tmp/nav_node_extra.log"
 
 failures = []
 
 
 def check(name, ok, detail=""):
-    print(("PASS  " if ok else "FAIL  ") + name + (("  :: " + detail) if detail else ""))
+    print(
+        ("PASS  " if ok else "FAIL  ") + name + (("  :: " + detail) if detail else "")
+    )
     if not ok:
         failures.append(name)
 
@@ -46,11 +55,17 @@ def main():
     holder = {"map": None}
     cmds = []
 
-    node.create_subscription(OccupancyGrid, "/map", lambda m: holder.update(map=m), latched)
     node.create_subscription(
-        Twist, "/cmd_vel",
-        lambda m: cmds.append((time.monotonic(),
-                               abs(m.linear.x) + abs(m.linear.y) + abs(m.angular.z))), 50)
+        OccupancyGrid, "/map", lambda m: holder.update(map=m), latched
+    )
+    node.create_subscription(
+        Twist,
+        "/cmd_vel",
+        lambda m: cmds.append(
+            (time.monotonic(), abs(m.linear.x) + abs(m.linear.y) + abs(m.angular.z))
+        ),
+        50,
+    )
     node.create_subscription(DiagnosticStatus, "/nav/status", lambda m: None, latched)
 
     odom_pub = node.create_publisher(Odometry, "/odom", 10)
@@ -65,7 +80,7 @@ def main():
     if grid is None:
         print("拿不到 /map：仿真没起")
         return 1
-    print("地图：%d x %d @ %.3f" % (grid.info.width, grid.info.height, grid.info.resolution))
+    print(f"地图：{grid.info.width} x {grid.info.height} @ {grid.info.resolution:.3f}")
 
     def cell(ix, iy):
         if ix < 0 or iy < 0 or ix >= grid.info.width or iy >= grid.info.height:
@@ -73,8 +88,10 @@ def main():
         return grid.data[iy * grid.info.width + ix] == 0
 
     def free(x, y):
-        return cell(int((x - grid.info.origin.position.x) / grid.info.resolution),
-                    int((y - grid.info.origin.position.y) / grid.info.resolution))
+        return cell(
+            int((x - grid.info.origin.position.x) / grid.info.resolution),
+            int((y - grid.info.origin.position.y) / grid.info.resolution),
+        )
 
     def disc(x, y, r):
         for k in range(16):
@@ -96,7 +113,7 @@ def main():
                 break
         if start is not None:
             break
-    print("起点：(%.2f, %.2f)" % start)
+    print("起点：({:.2f}, {:.2f})".format(*start))
 
     direction = None
     goal = None
@@ -114,14 +131,21 @@ def main():
     if goal is None:
         print("找不出 2 m 直路")
         return 1
-    print("目标：(%.2f, %.2f)  方向 %.0f°" % (goal[0], goal[1], math.degrees(direction)))
+    print(f"目标：({goal[0]:.2f}, {goal[1]:.2f})  方向 {math.degrees(direction):.0f}°")
 
     proc = subprocess.Popen(
-        ["bash", "-c", SOURCE + " && exec " + NODE_BIN + " --ros-args "
-         "-p localization_state_topic:=/acceptance/state "
-         "-p dynamic_obstacles_topic:=/obstacles_verify "
-         "-r odom:=/odom"],
-        stdout=open(LOG_PATH, "w", encoding="utf-8"), stderr=subprocess.STDOUT)
+        [
+            "bash",
+            "-c",
+            SOURCE + " && exec " + NODE_BIN + " --ros-args "
+            "-p localization_state_topic:=/acceptance/state "
+            "-p dynamic_obstacles_topic:=/obstacles_verify "
+            "-r odom:=/odom",
+        ],
+        # 句柄要活到子进程结束，不能交给 with
+        stdout=open(LOG_PATH, "w", encoding="utf-8"),  # noqa: SIM115
+        stderr=subprocess.STDOUT,
+    )
 
     def pump(seconds):
         end = time.monotonic() + seconds
@@ -147,8 +171,9 @@ def main():
     def send_goal(x, y, age_s=0.0):
         msg = PoseStamped()
         msg.header.frame_id = "map"
-        msg.header.stamp = rclpy.time.Time(seconds=node.get_clock().now().nanoseconds / 1e9 - age_s
-                                           ).to_msg()
+        msg.header.stamp = rclpy.time.Time(
+            seconds=node.get_clock().now().nanoseconds / 1e9 - age_s
+        ).to_msg()
         msg.pose.position.x = x
         msg.pose.position.y = y
         msg.pose.orientation.w = 1.0
@@ -166,20 +191,28 @@ def main():
         send_goal(goal[0], goal[1], age_s=10.0)
         pump(1.2)
         moved = any(v > 1e-3 for _, v in cmds[mark:])
-        check("② 10 秒前的目标被拒（不产生运动）", not moved,
-              "speed=%.3f" % max([v for _, v in cmds[mark:]] or [0.0]))
+        check(
+            "② 10 秒前的目标被拒（不产生运动）",
+            not moved,
+            f"speed={max([v for _, v in cmds[mark:]] or [0.0]):.3f}",
+        )
         check("② 日志写明'目标过旧'", "目标过旧" in log_text())
 
         # 反证：同样的点、新鲜时间戳 → 该动
         mark = len(cmds)
         send_goal(goal[0], goal[1], age_s=0.0)
         pump(1.5)
-        check("② 反证：新鲜目标被接受并产生运动",
-              any(v > 1e-3 for _, v in cmds[mark:]),
-              "speed=%.3f" % max([v for _, v in cmds[mark:]] or [0.0]))
+        check(
+            "② 反证：新鲜目标被接受并产生运动",
+            any(v > 1e-3 for _, v in cmds[mark:]),
+            f"speed={max([v for _, v in cmds[mark:]] or [0.0]):.3f}",
+        )
 
         # ---- ④ 动态障碍 ----
-        ahead = (start[0] + math.cos(direction) * 0.8, start[1] + math.sin(direction) * 0.8)
+        ahead = (
+            start[0] + math.cos(direction) * 0.8,
+            start[1] + math.sin(direction) * 0.8,
+        )
         array = DynamicObstacleArray()
         array.header.frame_id = "map"
         array.header.stamp = node.get_clock().now().to_msg()
@@ -205,10 +238,11 @@ def main():
         after = [v for _, v in cmds[mark:]]
         peak = max(after or [0.0])
         low = min(after or [0.0])
-        check("④ 障碍真的进了控制（速度显著下降 / 停下）",
-              peak > 0.0 and (low <= 0.05 or low <= 0.6 * peak),
-              "窗口内 max=%.3f min=%.3f（降幅 %.0f%%）" % (peak, low,
-                                                          100.0 * (1 - low / peak) if peak else 0))
+        check(
+            "④ 障碍真的进了控制（速度显著下降 / 停下）",
+            peak > 0.0 and (low <= 0.05 or low <= 0.6 * peak),
+            f"窗口内 max={peak:.3f} min={low:.3f}（降幅 {100.0 * (1 - low / peak) if peak else 0:.0f}%）",
+        )
     finally:
         proc.terminate()
         try:
@@ -219,7 +253,10 @@ def main():
         rclpy.shutdown()
 
     print()
-    print("结果：%s" % ("全部通过" if not failures else "未通过 -> " + ", ".join(failures)))
+    print(
+        "结果：%s"
+        % ("全部通过" if not failures else "未通过 -> " + ", ".join(failures))
+    )
     return 0 if not failures else 1
 
 

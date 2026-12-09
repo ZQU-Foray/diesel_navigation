@@ -102,10 +102,14 @@ class PoseGuard {
 
 /// 目标守卫的判定结果。
 enum class GoalVerdict {
-    kAccept, ///< 坐标系与时间戳都可信
-    kAcceptUnknownStamp, ///< 坐标系对，但消息没带时间戳（只能按"刚收到"处理，记一条警告）
-    kRejectFrame, ///< 坐标系不是约定的地图系
-    kRejectStale, ///< 目标比 `max_age_ns` 更旧（积压/回放的目标）
+    /// 坐标系与时间戳都可信。
+    kAccept,
+    /// 坐标系对，但消息没带时间戳（只能按"刚收到"处理，记一条警告）。
+    kAcceptUnknownStamp,
+    /// 坐标系不是约定的地图系。
+    kRejectFrame,
+    /// 目标比 `max_age_ns` 更旧（积压/回放的目标）。
+    kRejectStale,
 };
 
 /// 目标守卫的配置。

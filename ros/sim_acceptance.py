@@ -6,29 +6,34 @@
 """
 
 import math
+import os
 import subprocess
 import sys
 import time
 
 import rclpy
+from diesel_localization_ros.msg import LocalizationState
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from diesel_localization_ros.msg import LocalizationState
-
-import os
 
 # 手动脚本：跑之前先 colcon build，然后按需改这两个环境变量。
-NODE_BIN = os.environ.get("NAV_NODE_BIN", "install/diesel_navigation/lib/diesel_navigation/nav_node")
+NODE_BIN = os.environ.get(
+    "NAV_NODE_BIN", "install/diesel_navigation/lib/diesel_navigation/nav_node"
+)
 WS_SETUP = os.environ.get("NAV_WS_SETUP", os.path.expanduser("~/ws/install/setup.bash"))
-SOURCE = ("source /opt/ros/humble/setup.bash && source " + WS_SETUP + " && "
-          "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp")
+SOURCE = (
+    "source /opt/ros/humble/setup.bash && source " + WS_SETUP + " && "
+    "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp"
+)
 
 failures = []
 
 
 def check(name, ok, detail=""):
-    print(("PASS  " if ok else "FAIL  ") + name + (("  :: " + detail) if detail else ""))
+    print(
+        ("PASS  " if ok else "FAIL  ") + name + (("  :: " + detail) if detail else "")
+    )
     if not ok:
         failures.append(name)
 
@@ -59,21 +64,34 @@ def main():
     def on_map(msg):
         map_holder["msg"] = msg
 
-    node.create_subscription(LocalizationState, "/diesel/sentry/localization/state",
-                             on_localization, 10)
+    node.create_subscription(
+        LocalizationState, "/diesel/sentry/localization/state", on_localization, 10
+    )
     node.create_subscription(OccupancyGrid, "/map", on_map, latched)
-    node.create_subscription(Twist, "/cmd_vel", lambda m: cmds.append(
-        (time.monotonic(), abs(m.linear.x) + abs(m.linear.y) + abs(m.angular.z))), 50)
-    node.create_subscription(LocalizationState, "/diesel/sentry/localization/state",
-                             lambda m: None, 10)
+    node.create_subscription(
+        Twist,
+        "/cmd_vel",
+        lambda m: cmds.append(
+            (time.monotonic(), abs(m.linear.x) + abs(m.linear.y) + abs(m.angular.z))
+        ),
+        50,
+    )
+    node.create_subscription(
+        LocalizationState, "/diesel/sentry/localization/state", lambda m: None, 10
+    )
 
     odom_pub = node.create_publisher(Odometry, "/odom", 10)
     accept_state_pub = node.create_publisher(LocalizationState, "/acceptance/state", 10)
     goal_pub = node.create_publisher(PoseStamped, "/goal_pose", 10)
 
     from diagnostic_msgs.msg import DiagnosticStatus
-    node.create_subscription(DiagnosticStatus, "/nav/status",
-                             lambda m: statuses.append((time.monotonic(), m.level)), latched)
+
+    node.create_subscription(
+        DiagnosticStatus,
+        "/nav/status",
+        lambda m: statuses.append((time.monotonic(), m.level)),
+        latched,
+    )
 
     def pump(seconds, state_valid=True):
         end = time.monotonic() + seconds
@@ -99,14 +117,27 @@ def main():
 
     # 等仿真把地图/位姿喂上来
     deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline and not (map_holder["msg"] and state["have_pose"]):
+    while time.monotonic() < deadline and not (
+        map_holder["msg"] and state["have_pose"]
+    ):
         rclpy.spin_once(node, timeout_sec=0.05)
     if map_holder["msg"] is None or not state["have_pose"]:
-        print("仿真没就绪：map=%s pose=%s" % (map_holder["msg"] is not None, state["have_pose"]))
+        print(
+            "仿真没就绪：map={} pose={}".format(
+                map_holder["msg"] is not None, state["have_pose"]
+            )
+        )
         return 1
     grid = map_holder["msg"]
-    print("仿真地图：%d x %d @ %.3f，当前位姿 (%.2f, %.2f)" %
-          (grid.info.width, grid.info.height, grid.info.resolution, state["x"], state["y"]))
+    print(
+        "仿真地图：{} x {} @ {:.3f}，当前位姿 ({:.2f}, {:.2f})".format(
+            grid.info.width,
+            grid.info.height,
+            grid.info.resolution,
+            state["x"],
+            state["y"],
+        )
+    )
 
     def free_at(x, y):
         ix = int((x - grid.info.origin.position.x) / grid.info.resolution)
@@ -151,7 +182,7 @@ def main():
         print("地图里找不到带净空的自由格")
         return 1
     state["x"], state["y"] = start
-    print("起点（按地图挑）：(%.2f, %.2f)" % start)
+    print("起点（按地图挑）：({:.2f}, {:.2f})".format(*start))
 
     # 找一个 1.2~2.0 m、同直线全自由的目标
     goal = None
@@ -161,9 +192,12 @@ def main():
         for step in (1.2, 1.4, 1.6, 1.8, 2.0):
             x = start[0] + math.cos(angle) * step
             y = start[1] + math.sin(angle) * step
-            if all(free_world(start[0] + math.cos(angle) * s,
-                              start[1] + math.sin(angle) * s)
-                   for s in [i * 0.05 for i in range(int(step / 0.05) + 1)]):
+            if all(
+                free_world(
+                    start[0] + math.cos(angle) * s, start[1] + math.sin(angle) * s
+                )
+                for s in [i * 0.05 for i in range(int(step / 0.05) + 1)]
+            ):
                 best = (x, y)
         if best is not None:
             goal = best
@@ -171,15 +205,22 @@ def main():
     if goal is None:
         print("附近找不到可直达的自由点")
         return 1
-    print("目标：(%.2f, %.2f)" % goal)
+    print("目标：({:.2f}, {:.2f})".format(*goal))
 
-    log = open("/tmp/nav_node_sim.log", "w", encoding="utf-8")
+    # 句柄要活到子进程结束，不能交给 with
+    log = open("/tmp/nav_node_sim.log", "w", encoding="utf-8")  # noqa: SIM115
     proc = subprocess.Popen(
-        ["bash", "-c", SOURCE + " && exec " + NODE_BIN + " --ros-args "
-         "-p localization_state_topic:=/acceptance/state "
-         "-p dynamic_obstacles_topic:=/diesel/sentry/localization/dynamic_obstacles "
-         "-r odom:=/odom"],
-        stdout=log, stderr=subprocess.STDOUT)
+        [
+            "bash",
+            "-c",
+            SOURCE + " && exec " + NODE_BIN + " --ros-args "
+            "-p localization_state_topic:=/acceptance/state "
+            "-p dynamic_obstacles_topic:=/diesel/sentry/localization/dynamic_obstacles "
+            "-r odom:=/odom",
+        ],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
     try:
         pump(2.0)
 
@@ -192,8 +233,11 @@ def main():
         bad.pose.orientation.w = 1.0
         goal_pub.publish(bad)
         pump(1.0)
-        check("B frame_id=odom 的目标被拒（没有运动）",
-              not cmds or cmds[-1][1] <= 1e-3, "speed=%.3f" % (cmds[-1][1] if cmds else -1))
+        check(
+            "B frame_id=odom 的目标被拒（没有运动）",
+            not cmds or cmds[-1][1] <= 1e-3,
+            "speed=%.3f" % (cmds[-1][1] if cmds else -1),
+        )
 
         # C：map 系目标被接受
         good = PoseStamped()
@@ -205,9 +249,11 @@ def main():
         mark = len(cmds)
         goal_pub.publish(good)
         pump(2.5)
-        check("C frame_id=map 的目标被接受并产生运动",
-              any(v > 1e-3 for _, v in cmds[mark:]),
-              "speed=%.3f" % max([v for _, v in cmds[mark:]] or [0.0]))
+        check(
+            "C frame_id=map 的目标被接受并产生运动",
+            any(v > 1e-3 for _, v in cmds[mark:]),
+            f"speed={max([v for _, v in cmds[mark:]] or [0.0]):.3f}",
+        )
 
         def send_goal():
             msg = PoseStamped()
@@ -235,14 +281,18 @@ def main():
             if cmds and cmds[-1][1] <= 1e-3 and last_move is not None:
                 zero_after = cmds[-1][0] - last_move
                 break
-        check("D pose_valid=false 后 ≤300 ms 归零",
-              zero_after is not None and zero_after <= 0.30,
-              "实测 %.0f ms" % (zero_after * 1000.0) if zero_after else "没有归零")
+        check(
+            "D pose_valid=false 后 ≤300 ms 归零",
+            zero_after is not None and zero_after <= 0.30,
+            "实测 %.0f ms" % (zero_after * 1000.0) if zero_after else "没有归零",
+        )
         pump(0.3, state_valid=False)
 
-        check("D pose_valid=false 有上报",
-              any(level_is_error(lv) for _, lv in statuses[n_status:]),
-              "累计 %d 条" % len(statuses[n_status:]))
+        check(
+            "D pose_valid=false 有上报",
+            any(level_is_error(lv) for _, lv in statuses[n_status:]),
+            f"累计 {len(statuses[n_status:])} 条",
+        )
 
         mark = len(cmds)
         pump(1.5, state_valid=True)
@@ -261,12 +311,16 @@ def main():
             if cmds and cmds[-1][1] <= 1e-3 and last_move is not None:
                 zero_after_a = cmds[-1][0] - last_move
                 break
-        check("A 断 odom 后 ≤300 ms 速度归零",
-              zero_after_a is not None and zero_after_a <= 0.30,
-              "实测 %.0f ms" % (zero_after_a * 1000.0) if zero_after_a else "没有归零")
-        check("A 有'位姿失效'上报",
-              any(level_is_error(lv) for _, lv in statuses[n_status_a:]),
-              "累计 %d 条" % len(statuses[n_status_a:]))
+        check(
+            "A 断 odom 后 ≤300 ms 速度归零",
+            zero_after_a is not None and zero_after_a <= 0.30,
+            "实测 %.0f ms" % (zero_after_a * 1000.0) if zero_after_a else "没有归零",
+        )
+        check(
+            "A 有'位姿失效'上报",
+            any(level_is_error(lv) for _, lv in statuses[n_status_a:]),
+            f"累计 {len(statuses[n_status_a:])} 条",
+        )
     finally:
         proc.terminate()
         try:
@@ -278,7 +332,10 @@ def main():
         rclpy.shutdown()
 
     print()
-    print("结果：%s" % ("全部通过" if not failures else "未通过 -> " + ", ".join(failures)))
+    print(
+        "结果：%s"
+        % ("全部通过" if not failures else "未通过 -> " + ", ".join(failures))
+    )
     return 0 if not failures else 1
 
 
