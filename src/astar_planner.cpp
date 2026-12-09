@@ -163,6 +163,58 @@ bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to, dou
     return true;
 }
 
+/// 把折线的尖角磨成二次贝塞尔小圆角。
+///
+/// 为什么：纯追踪在尖角处会切内圈——593 方壳实测在柱角切进去 12 cm，而方壳对角 0.419 m，
+/// 一压就压上柱角（2026-12-08：300 组随机任务的压墙点全在两块高地柱的凸角上）。
+/// 路径圆滑之后没有内圈可切，压墙就没了。
+///
+/// 只磨"磨完仍然方壳可通行"的角：任何一段过不了就保留原尖角（宁可直角，不可压墙）。
+void round_corners(const CostmapView& map, std::vector<Vec2>* pts, double radius, double half) {
+    if (pts->size() < 3 || !(radius > 0.0)) {
+        return;
+    }
+    constexpr int kSamples = 6;
+    std::vector<Vec2> out;
+    out.reserve(pts->size() * (kSamples + 1));
+    out.push_back((*pts)[0]);
+    for (size_t i = 1; i + 1 < pts->size(); ++i) {
+        const Vec2& a = (*pts)[i - 1];
+        const Vec2& p = (*pts)[i];
+        const Vec2& b = (*pts)[i + 1];
+        const double la = std::hypot(p.x - a.x, p.y - a.y);
+        const double lb = std::hypot(b.x - p.x, b.y - p.y);
+        if (la < 1e-9 || lb < 1e-9) {
+            out.push_back(p);
+            continue;
+        }
+        const double r = std::min(radius, std::min(la, lb) * 0.45);
+        const Vec2 t1{p.x + (a.x - p.x) / la * r, p.y + (a.y - p.y) / la * r};
+        const Vec2 t2{p.x + (b.x - p.x) / lb * r, p.y + (b.y - p.y) / lb * r};
+        std::vector<Vec2> arc;
+        arc.reserve(kSamples + 1);
+        arc.push_back(t1);
+        for (int k = 1; k <= kSamples; ++k) {
+            const double s = static_cast<double>(k) / static_cast<double>(kSamples);
+            const double u = 1.0 - s;
+            arc.push_back(Vec2{u * u * t1.x + 2.0 * u * s * p.x + s * s * t2.x,
+                               u * u * t1.y + 2.0 * u * s * p.y + s * s * t2.y});
+        }
+        bool ok = half <= 0.0 || line_of_sight(map, out.back(), arc.front(), half);
+        for (size_t k = 0; ok && k + 1 < arc.size(); ++k) {
+            if (!line_of_sight(map, arc[k], arc[k + 1], half)) {
+                ok = false;
+            }
+        }
+        if (!ok || (half > 0.0 && !line_of_sight(map, arc.back(), b, half))) {
+            out.push_back(p); // 磨不了就保留尖角
+            continue;
+        }
+        out.insert(out.end(), arc.begin(), arc.end());
+    }
+    out.push_back(pts->back());
+    *pts = out;
+}
 /// 一段直线的行走代价（保守采样）。捷径化必须看代价，否则会把"隧道偏好"抄成直穿。
 double segment_cost(const CostmapView& map, const Vec2& from, const Vec2& to, double cost_weight,
                     double prefer_weight) {
@@ -337,8 +389,7 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
             // 方壳校验：按「当前格 → 邻格」的方向判一次。
             // 轴对齐的边只要半宽，45° 的边要 half×√2——窄口于是"只许摆正进"。
             // 起步放宽：贴墙停车时起点一圈按方壳全是死的，头 0.15 m 不判，先把车挪出来。
-            const bool relax_start =
-                g_score[static_cast<size_t>(current.index)] < kStartRelaxDist;
+            const bool relax_start = g_score[static_cast<size_t>(current.index)] < kStartRelaxDist;
             if (need_footprint && !relax_start) {
                 Vec2 neighbor_world{};
                 if (!map.grid_to_world(nx, ny, &neighbor_world)) {
@@ -346,8 +397,7 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                 }
                 const double edge_yaw = std::atan2(neighbor_world.y - current_world.y,
                                                    neighbor_world.x - current_world.x);
-                if (!footprint_free(map, neighbor_world, edge_yaw,
-                                    params_.footprint_half_width)) {
+                if (!footprint_free(map, neighbor_world, edge_yaw, params_.footprint_half_width)) {
                     continue;
                 }
             }
@@ -408,8 +458,7 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
             for (size_t next = anchor + 2; next < cells.size(); ++next) {
                 best_chain += segment_cost(map, cells[next - 1], cells[next], params_.cost_weight,
                                            params_.prefer_weight);
-                if (!line_of_sight(map, cells[anchor], cells[next],
-                                   params_.footprint_half_width)) {
+                if (!line_of_sight(map, cells[anchor], cells[next], params_.footprint_half_width)) {
                     continue;
                 }
                 const double direct = segment_cost(map, cells[anchor], cells[next],
@@ -440,6 +489,11 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
         }
     } else {
         reduced = cells;
+    }
+
+    // 拐点磨圆角（只在方壳口径下做：圆盘口径本来就不切角）。
+    if (params_.footprint_half_width > 0.0) {
+        round_corners(map, &reduced, params_.corner_radius, params_.footprint_half_width);
     }
 
     out->reserve(reduced.size() + 2);
