@@ -158,8 +158,12 @@ class NavEngine {
     /// @return true 表示本周期已被它接管
     bool align_before_narrow(const Pose2& pose, VelocityCommand* out);
 
-    /// 把外部地图拷一份，并按车体半径膨胀成"安全层"：规划与自检都在它上面做。
-    void build_safe_map(const CostmapView& map);
+    /// 把外部地图拷一份，按 `inflate_radius` 膨胀成"安全层"：规划与自检都在它上面做。
+    ///
+    /// @param inflate_radius 圆盘膨胀半径（米）。**启用方壳校验时必须传 0**：
+    ///        方壳自己就是碰撞判据，再叠加圆盘等于双重计（0.82 m 隧道会被算成
+    ///        需要 0.62 m 净空，直接判死——2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
+    void build_safe_map(const CostmapView& map, double inflate_radius);
 
     /// 刹车用的"护栏地图"：只按半个车体半径膨胀——留一点余量，但不至于把窄口堵死。
     void build_guard_map(const CostmapView& map, double radius);

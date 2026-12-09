@@ -108,7 +108,7 @@ bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
     return true;
 }
 
-void NavEngine::build_safe_map(const CostmapView& map) {
+void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     std::string error;
     // 每次都从原图重建：动态障碍会变，缓存一份旧的比不做更危险。
     if (safe_.width() != map.width() || safe_.height() != map.height() ||
@@ -119,7 +119,7 @@ void NavEngine::build_safe_map(const CostmapView& map) {
     }
     // 清成未知，再用静态层把非未知格刷进来（set_static_layer 内部会 reset）。
     safe_.set_static_layer(map, &error);
-    const double radius = std::max(0.0, options_.robot_radius);
+    const double radius = std::max(0.0, inflate_radius);
     if (radius > 0.0) {
         // 内切半径 = 车体半径：这个距离内一律致死，规划自然走中间。
         // 外半径 = radius * span：越大，规划器越愿意离墙远一点（见 Options::inflation_span）。
@@ -400,7 +400,13 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
         return NavError::kGoalInLethal;
     }
 
-    build_safe_map(map);
+    // 方壳校验开着时，规划图**不再按圆盘预膨胀**：方壳就是碰撞判据，
+    // 再叠一层 0.32 等于把 0.82 m 的隧道算成要 0.62 m 净空，直接被判死
+    // （2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
+    const bool use_footprint = options_.footprint_half_width > 0.0;
+    const double plan_inflate = use_footprint ? 0.0 : options_.robot_radius;
+
+    build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
     planner_.set_footprint_half_width(options_.footprint_half_width);
@@ -411,7 +417,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     }
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
-    build_safe_map(map);
+    build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     out->clear();

@@ -430,6 +430,14 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                    (reduced.back().x != cells.back().x || reduced.back().y != cells.back().y)) {
             reduced.push_back(cells.back());
         }
+        // 末段也要过方壳：平滑只保证了「格子链内部」的直连，而输出会在最后补一个精确的
+        // 终点位姿——那一段没人判过。实测（2026-12-07）左上→右下就是这条末段斜切墙角，
+        // 方壳校验 −0.118 m。失败就退回未平滑的格链（糙但合法）。
+        if (params_.footprint_half_width > 0.0 && !reduced.empty() &&
+            !line_of_sight(map, reduced.back(), Vec2{goal.x, goal.y},
+                           params_.footprint_half_width)) {
+            reduced = cells;
+        }
     } else {
         reduced = cells;
     }
