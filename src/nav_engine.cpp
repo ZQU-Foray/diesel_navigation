@@ -221,7 +221,7 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) con
     // 为什么不用几点采样：墙的**角**可以从采样点之间捅进方壳内部而一个点都不碰
     // （四角 + 四边中点之间有 0.32 m 的空档，最多能捅进 0.16 m）。2026-12-02 反方向
     // 实跑就是这样——引擎说能走、驱动说被挡，车一路挤进死角。
-    const double half = std::max(0.0, options_.footprint_half_width);
+    const double half = std::max(0.0, options_.footprint_half_width + options_.footprint_margin);
     const double c = std::cos(pose.yaw);
     const double s = std::sin(pose.yaw);
     const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
@@ -409,7 +409,8 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
-    planner_.set_footprint_half_width(options_.footprint_half_width);
+    // 规划与执行用同一把尺子：方壳半宽 + 余量（余量给了就一并算进去）
+    planner_.set_footprint_half_width(options_.footprint_half_width + options_.footprint_margin);
     PlanningOptions options;
     NavError error = planner_.plan(safe_, pose, goal, options, out);
     if (error == NavError::kNone) {
@@ -566,7 +567,14 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // 上下限都可由参数给：下限压得太低会把车放进"实车会蹭墙"的缝里
     // （2026-11-10 实测：半径按 0.25 假设时最小净空 0.11 m；按实测车体 593 mm 重算后，
     //  0.6 × 0.32 = 0.192 m 才够），所以这个值是要拿来权衡的，不该写死。
-    const double here_clear = local_clearance(map, Vec2{pose.x, pose.y});
+    // 外部路径模式下 set_goal/replan 没跑过，safe_ 还是空的；这里补一次，
+    // 保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
+    if (safe_.width() != map.width() || safe_.height() != map.height()) {
+        const bool use_footprint = options_.footprint_half_width > 0.0;
+        build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
+    }
+
+    const double here_clear = local_clearance(safe_, Vec2{pose.x, pose.y});
     const double guard_radius =
         std::min(options_.robot_radius * options_.guard_ratio_max,
                  std::max(options_.robot_radius * options_.guard_floor_ratio, here_clear * 0.8));
@@ -583,7 +591,10 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
             continue;
         }
         // 沿指令弧 + 车身方块预演：按"能安全走多远"给速度（nav2 RPP 的时间-碰撞比例）。
-        const double factor = arc_free_factor(map, pose, candidate);
+        // 方壳预演用
+        // safe_：区域表只作用在派生图上，原始图里隧道仍是黑墙，拿它判会卡死洞口（2026-12-08
+        // 实测）。
+        const double factor = arc_free_factor(safe_, pose, candidate);
         last_arc_factor_ = factor;
         if (factor > 0.0) {
             chosen = candidate;
@@ -601,7 +612,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         // 只认"远离最近障碍"不够——最近那面墙可能在地图边缘，退无可退（2026-11-07 边缘角落 case）。
         {
             const Vec2 here{pose.x, pose.y};
-            const double here_clear = local_clearance(map, here);
+            const double here_clear = local_clearance(safe_, here);
             const double probe = std::max(0.3, options_.robot_radius * 1.2);
             double best_clear = here_clear;
             Vec2 best_dir{0.0, 0.0};
@@ -612,7 +623,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                 if (!segment_clear(map, here, ahead)) {
                     continue;
                 }
-                const double clear = local_clearance(map, ahead);
+                const double clear = local_clearance(safe_, ahead);
                 if (clear > best_clear + 0.01) {
                     best_clear = clear;
                     best_dir = dir;

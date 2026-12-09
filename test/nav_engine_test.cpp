@@ -93,6 +93,39 @@ DriveResult drive(diesel::nav::NavEngine* engine, const diesel::nav::CostmapView
 }
 
 /// 走一条直线，必须真的到终点。
+/// 区域表里的隧道不能被「方壳预演」判死（2026-12-08 回归）。
+///
+/// 当天真 bug：`arc_free_factor` 与 `local_clearance` 读的是**原始图**，而区域表只作用在
+/// 派生图 `safe_`/`guard_` 上。于是隧道那一段在原始图里仍是实心黑墙——车一进洞口就被判
+/// 「前方压墙」，逐帧先退再跟，重规划三次耗尽（真图上表现为 x≈2.95 原地罚站约 10 秒）。
+///
+/// 这里造一堵整墙 + 一条只由区域表开出来的隧道：车必须穿过去。
+/// 谁把预演改回读原始图，这条会立刻红。
+void test_tunnel_region_is_not_dead() {
+    diesel::nav::Costmap map = make_open_map();
+    // 竖墙：x ∈ [2.00, 2.60]，整列致死
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    // 隧道：y ∈ [2.15, 2.95]，靠区域表 force_open 打开
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    const DriveResult r = drive(&engine, map, diesel::nav::Pose2{0.50, 2.55, 0.0},
+                                diesel::nav::Pose2{3.50, 2.55, 0.0});
+    check(r.status == diesel::nav::NavStatus::kReached,
+          "engine: 走区域表开出来的隧道能到（预演不能用原始图判死）");
+    check(r.final_distance <= 0.15, "engine: 穿隧道后终点误差在容差内");
+}
+
 void test_reaches_goal() {
     const diesel::nav::Costmap map = make_open_map();
     diesel::nav::NavEngine engine;
@@ -426,6 +459,7 @@ int main() {
     test_rejects_invalid_input();
     test_nonzero_origin_alignment();
     test_arc_collision_stops_before_wall();
+    test_tunnel_region_is_not_dead();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
