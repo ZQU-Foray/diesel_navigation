@@ -180,8 +180,7 @@ NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path,
     //    （纯追踪那条已经踩过这个坑，2026-12-04 实测卡死）。
     std::vector<double> cum(path.size(), 0.0);
     for (size_t i = 1; i < path.size(); ++i) {
-        cum[i] = cum[i - 1] +
-                 std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
+        cum[i] = cum[i - 1] + std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
     }
     double best_dist = 1e9;
     Vec2 closest{};

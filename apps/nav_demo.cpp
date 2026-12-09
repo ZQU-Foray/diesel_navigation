@@ -65,15 +65,14 @@ diesel::nav::Costmap make_demo_map() {
 }
 
 void print_usage() {
-    std::printf(
-        "用法: nav_demo [--yaml FILE] [--start-x X] [--start-y Y] [--start-yaw RAD]\n"
-        "               [--goal-x X] [--goal-y Y] [--params YAML] [--robot YAML]\n"
-        "               [--regions FILE] [--dump-path CSV]\n"
-        "  默认用内置演示地图（4 m x 3 m，中间一堵墙留口）。\n"
-        "  --params   通用参数文件（如 config/shared.yaml）\n"
-        "  --robot    车种覆盖文件（如 config/rmul_2027.yaml），叠加在 --params 之上\n"
-        "  --regions  区域表（隧道 / 通道，标成偏好）\n"
-        "  --dump-path 把规划出的路径写成 CSV（x,y），给 plan-check.py 做方壳校验\n");
+    std::printf("用法: nav_demo [--yaml FILE] [--start-x X] [--start-y Y] [--start-yaw RAD]\n"
+                "               [--goal-x X] [--goal-y Y] [--params YAML] [--robot YAML]\n"
+                "               [--regions FILE] [--dump-path CSV]\n"
+                "  默认用内置演示地图（4 m x 3 m，中间一堵墙留口）。\n"
+                "  --params   通用参数文件（如 config/shared.yaml）\n"
+                "  --robot    车种覆盖文件（如 config/rmul_2027.yaml），叠加在 --params 之上\n"
+                "  --regions  区域表（隧道 / 通道，标成偏好）\n"
+                "  --dump-path 把规划出的路径写成 CSV（x,y），给 plan-check.py 做方壳校验\n");
 }
 
 } // namespace
