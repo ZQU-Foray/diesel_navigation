@@ -484,3 +484,39 @@ Rejected:
 
 验证（2026-11-10，Ubuntu 22.04 + Humble）：`colcon build` 通过；集成冒烟（rclpy 发 4×3 m 带墙地图 +
 固定位姿 + 目标）→ 节点规划出 6 个路径点、`cmd_vel` 达到 2.5 m/s 限速、20 Hz 共 120 帧，判定 **PASS**。
+## 2026-12-09 · 导航侧四条守卫：位姿超时 / pose_valid / 目标帧 / 动态障碍
+
+**背景**：2026-12-08 组织集成审计（Discussion #15，§1.3 P-2、§5.2、§5.4）点给导航组四条：
+只订 map/odom/goal_pose、不读 `pose_valid`、不校验 `frame_id`/`stamp`、`has_pose_` 永不复位、
+不读障碍物。实测反例：`frame_id:"odom"` 的目标 60/60 全被接受并按地图系执行；断 odom 后
+60/60 仍出非零速度、13 s 内无任何失效上报。
+
+**决定**：
+
+1. **`pose_valid` 是唯一放行条件**。订阅 `diesel_localization_ros/LocalizationState`，
+   `pose_valid=false` → 立刻停（不等超时），并按"定位失效"发一条 `nav/status`（DiagnosticStatus）。
+   依据：`LocalizationState.msg` 的契约原文「只有本字段为 true 时才允许消费 pose」。
+2. **位姿超时 250 ms**，与决策侧同口径。`has_pose_` 由守卫每周期重算（超时即置 false），
+   不再"只置 true"。为什么是 250 ms：20 Hz 控制 × 5 帧，允许丢 5 帧，再长就等于拿旧位姿闭环。
+3. **目标帧必须是 `map`**（可配），空帧名同样拒绝；`stamp` 非零且超过 500 ms 也拒绝。
+   为什么不能"宽容"：错帧的目标是另一张地图上的坐标，规划出来的线比撞墙更难查。
+4. **动态障碍只取几何**：`DynamicObstacleArray` → `Costmap::stamp_obstacles`（圆心 + 半边长），
+   语义（敌我）不在这里判断，按设计 §2.1 归 vision/decision。
+5. **两套依赖都做成可选**：找不到 `diesel_localization_ros` 就退化为"只看 odom 新鲜度"，
+   编译输出写明走了哪套。这样纯 CMake 构建与没有 L3 的环境都不会被拖死。
+
+**不采用的方案**：
+
+- 只改 README 不改代码（审计要的是运行时行为，文档改不动 60/60 的实测）；
+- 把 `pose` 数据源也从 odom 换成 `LocalizationState`（本仓 README 写明"暂不接 TF"，换数据源
+  是另一件事，且会和 TF 树一起返工）；
+- 在节点里 inline 写判断（会绕过 `-Werror` 之外的单元测试；抽成 `PoseGuard`/`GoalGuard` 才能
+  在 CI 里跑，见 `test/nav_guards_test.cpp`）。
+
+**代价**：`goal_pose` 不带 `stamp` 时只警告不拒（RViz 可能不带），这条留了口子；
+`nav/status` 只在翻转时发一条，不做周期心跳。
+
+**验收**：`nav_node_acceptance_test`（进程内，见下）8/8 通过——帧错目标 0 运动、断 odom 248 ms
+归零且有 1 条 ERROR、`pose_valid=false` 64 ms 归零、恢复后重新出速度。
+为什么放进程内：本机 WSL 的跨进程 DDS 数据面不通（discovery 能看到端点、消息收不到，
+自带 `demo_nodes_cpp talker` + `ros2 topic echo` 也一样），进程内共享同一 participant 才稳定复现。

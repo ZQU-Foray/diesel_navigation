@@ -155,9 +155,25 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 | 订阅 | `map` | `nav_msgs/OccupancyGrid`（`transient_local`，晚启动也能拿到） |
 | 订阅 | `odom` | `nav_msgs/Odometry`（取位姿；**暂不接 TF 树**——定位模块还没接） |
 | 订阅 | `goal_pose` | `geometry_msgs/PoseStamped`（RViz 的 2D Goal Pose） |
+| 订阅 | `localization/state` | `diesel_localization_ros/LocalizationState`（**`pose_valid` 是放行条件**，见下） |
+| 订阅 | `dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray`（进代价图动态层） |
 | 发布 | `cmd_vel` | `geometry_msgs/Twist`（`vx`/`vy`/`omega`） |
+| 发布 | `nav/status` | `diagnostic_msgs/DiagnosticStatus`（只在"能用/不能用"翻转时一条） |
 
-参数：`params_file`、`robot_file`、`regions_file`、`control_rate`（默认 20 Hz）。
+参数：`params_file`、`robot_file`、`regions_file`、`control_rate`（默认 20 Hz），以及
+`pose_timeout`（0.25 s）、`health_timeout`（0.5 s）、`goal_max_age`（0.5 s）、`map_frame`（`map`）、
+`localization_state_topic`、`dynamic_obstacles_topic`。
+
+**四条守卫**（对应 2026-12-08 集成审计 §5.2/§5.4 点给导航组的问题，逻辑在核心里可单测）：
+
+1. **位姿超时**：最后一帧 `odom` 超过 `pose_timeout` → 停（`has_pose_` 复位，不再拿旧位姿跑）；
+2. **`pose_valid`**：`localization/state` 说位姿不可用（`pose_valid=false`）→ **立刻**停，不等超时；
+   健康消息本身超过 `health_timeout` 也按不可用处理（把"失去消息"和"消息说没事"分开）；
+3. **目标帧**：`goal_pose.header.frame_id` 必须是 `map_frame`，否则拒绝（错帧的线等于另一张地图的线）；
+   `frame_id` 为空同样拒绝；`stamp` 非零且超过 `goal_max_age` 也拒绝（积压/回放的目标）；
+4. **动态障碍**：`dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义），空数组表示"这一帧没有"。
+
+找不到 `diesel_localization_ros` 时节点仍能编（只降级成"只看 odom 新鲜度"），编译输出里会写明用了哪套。
 
 ```bash
 source /opt/ros/humble/setup.bash && colcon build
@@ -176,8 +192,8 @@ source /opt/ros/humble/setup.bash && colcon build
 python3 ros/smoke_nav_node.py     # 5 秒内收到 |v| > 0.1 m/s 即 PASS
 ```
 
-> **还没接的**：TF / `diesel_localization` 的位姿（现在直接吃 `odom`）、`diesel_vision` 的动态障碍、
-> 参数动态重配。这些等上游接口定了再接，不然接口会返工。
+> **还没接的**：TF 树（位姿仍直接吃 `odom`，定位的 `pose` 只当放行条件）、
+> `diesel_vision` 的语义标签、参数动态重配。这些等上游接口定了再接，不然接口会返工。
 
 ## 依赖
 

@@ -79,3 +79,14 @@ Commit: （首次提交）
 - [x] 每个新增模块带独立可执行测试（`grid_map_test` / `costmap_test` / `astar_planner_test` /
       `pursuit_controller_test` / `nav_engine_test` / `types_test`）
 - [ ] PR #1 合入：**只差有人 Approve 与实机验证**（代码不再改动）
+
+## 2026-12-09 · 集成审计的导航侧四条守卫（已落地，待评审）
+
+对应 `ZQU-Foray` Discussion #15 的 §1.3 P-2 / §5.2 / §5.4：
+
+- [x] `nav_guards.{hpp,cpp}`：`PoseGuard`（odom 超时 + `pose_valid` + 健康超时）、`GoalGuard`（帧名 + 时间戳）
+- [x] `nav_node` 接 `localization/state` 与 `dynamic_obstacles`，翻转时发 `nav/status`
+- [x] `nav_node` 的类抽到 `ros/nav_node.hpp`，进程内集成验收 `nav_node_acceptance_test` 8/8 通过
+- [x] `test/nav_guards_test.cpp`：12 组断言，进 `ctest`
+- [x] 顺手修掉 `apps/nav_region_fuzz.cpp` 在 `ef9d88c` 里的整文件乱码（`heat_hit` 被注释掉，分支上编不过）
+- [ ] `NavigateToGoal` Action：等 `diesel_interfaces` 冻结契约（不在本仓可解范围）
