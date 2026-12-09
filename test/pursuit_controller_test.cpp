@@ -299,6 +299,82 @@ void test_command_is_in_body_frame() {
     check(std::fabs(diff_straight.omega) < 1e-6, "body frame: no turn when aligned");
 }
 
+/// 起步先原地转向：车头背对路径时**只转不走**（nav2 RPP 的 rotate_to_heading）。
+///
+/// 差速车一边转一边往前蹭会蹭出大弧：2026-12-02 反方向实跑时车头 -41°、路径要
+/// 往 +139° 走，纯追踪边转边冲，偏出 0.67 m，最后卡在内角。
+void test_rotate_to_heading_before_moving() {
+    diesel::nav::PursuitParams params;
+    params.differential_drive = true;
+    params.rotate_to_heading = true;
+    params.rotate_to_heading_min_angle = 0.785;
+    params.rotate_to_heading_omega = 1.2;
+    diesel::nav::PursuitController controller(params);
+
+    const diesel::nav::Path path = make_straight_path(); // 沿 +x 的一条直线
+    // 车头朝 -x（背对路径），人站在路径起点上
+    const diesel::nav::Pose2 backwards{0.10, 0.0, 3.14159265358979324};
+    diesel::nav::VelocityCommand cmd;
+    check(controller.compute(backwards, path, 0.05, &cmd) == diesel::nav::NavError::kNone,
+          "rotate: compute ok");
+    check(std::fabs(cmd.vx) < 1e-9, "rotate: no forward motion while turning");
+    // 正好 180° 时转向的符号由浮点符号决定（+π 或 -π），只要求"确实在按设定速率转"。
+    check(std::fabs(std::fabs(cmd.omega) - params.rotate_to_heading_omega) < 1e-6,
+          "rotate: turns at the configured rate");
+    check(std::fabs(cmd.omega) <= params.rotate_to_heading_omega + 1e-9,
+          "rotate: uses the configured rotate rate");
+
+    // 车头已经对正：这一帧起不再原地转，正常往前走。
+    const diesel::nav::Pose2 aligned{0.10, 0.0, 0.0};
+    diesel::nav::VelocityCommand cmd2;
+    check(controller.compute(aligned, path, 0.05, &cmd2) == diesel::nav::NavError::kNone,
+          "rotate: aligned compute ok");
+    check(std::fabs(cmd2.vx) > 1e-6, "rotate: drives once aligned");
+}
+
+/// 贴墙降速：净空小于 cost_scaling_dist 时按比例降（nav2 RPP 的 cost regulation）。
+void test_clearance_scaling_slows_down() {
+    diesel::nav::PursuitParams params;
+    params.max_linear = 1.0;
+    params.cost_scaling_dist = 0.60;
+    params.cost_scaling_min_ratio = 0.35;
+    // 一条够长的直线（10 m）：否则 40 帧就到头了，比的是"到点减速"而不是"贴墙降速"。
+    diesel::nav::Path path;
+    for (int i = 0; i <= 200; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0});
+    }
+    const diesel::nav::Pose2 start{0.10, 0.0, 0.0};
+
+    // 跑几十帧再比：第一帧被变化率限幅压着（6 m/s² × 0.05 s = 0.3 m/s），
+    // 两边都会被压到同一档，看不出差别。
+    diesel::nav::PursuitController far(params);
+    diesel::nav::Pose2 free_pose = start;
+    diesel::nav::VelocityCommand free_cmd;
+    for (int i = 0; i < 40; ++i) {
+        far.compute(free_pose, path, 0.05, &free_cmd);
+        free_pose.x += free_cmd.vx * 0.05;
+    }
+
+    diesel::nav::PursuitController near(params);
+    near.set_clearance(0.30); // 0.30 / 0.60 = 0.5 倍
+    diesel::nav::Pose2 near_pose = start;
+    diesel::nav::VelocityCommand near_cmd;
+    for (int i = 0; i < 40; ++i) {
+        near.compute(near_pose, path, 0.05, &near_cmd);
+        near_pose.x += near_cmd.vx * 0.05;
+    }
+
+    check(near_cmd.vx < free_cmd.vx * 0.6, "clearance: slows down near a wall");
+    check(near_cmd.vx > 1e-3, "clearance: still makes progress");
+
+    // 贴到极限也不能停死：min_ratio 是下限。
+    diesel::nav::PursuitController hug(params);
+    hug.set_clearance(0.05);
+    diesel::nav::VelocityCommand hug_cmd;
+    hug.compute(start, path, 0.05, &hug_cmd);
+    check(hug_cmd.vx > 1e-3, "clearance: never stalls completely");
+}
+
 } // namespace
 
 int main() {
@@ -313,6 +389,8 @@ int main() {
     test_heading_alignment_at_goal();
     test_differential_folds_lateral_into_turn();
     test_command_is_in_body_frame();
+    test_rotate_to_heading_before_moving();
+    test_clearance_scaling_slows_down();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

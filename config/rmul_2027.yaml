@@ -27,3 +27,9 @@ astar.max_expansions: 200000
 # 而差速底盘只吃前向和自转，`vy` 全被丢掉——车只会往前蹭，
 # 贴着北墙走廊卡在 (10.06, 7.69)，最后 err=5（recovery_exhausted）。
 pursuit.differential_drive: true
+# 起步先原地转向（nav2 RPP 的 rotate_to_heading）：差速车起步掉头时只转不走。
+# 2026-12-02 反方向实跑：车头背对路径，纯追踪一边转一边蹭，偏出 0.67 m 后卡在内角。
+pursuit.rotate_to_heading: true
+# 车身方块实测半宽（593 mm 车的半宽）：碰撞预演按它判，别拿圆盘半径 0.32 顶。
+# 2026-12-02 反方向实跑：用 0.32 当半宽，方壳在 45° 时多占 3.4 cm，把线的余量吃光。
+engine.footprint_half_width: 0.2965

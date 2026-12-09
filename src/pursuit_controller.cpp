@@ -117,6 +117,10 @@ double estimate_curvature(const Path& path, const Vec2& from, double forward_dis
 
 } // namespace
 
+void PursuitController::set_clearance(double clearance_m) {
+    clearance_ = (std::isfinite(clearance_m) && clearance_m >= 0.0) ? clearance_m : 1.0e9;
+}
+
 void PursuitController::set_lookahead_scale(double scale) {
     lookahead_scale_ = clamp(scale, 0.2, 1.0);
 }
@@ -125,6 +129,9 @@ void PursuitController::reset() {
     last_command_ = VelocityCommand{};
     last_scale_ = 1.0;
     has_last_ = false;
+    // 新路径 = 重新起步：先允许一次原地转向，净空按未知处理（等引擎告知）。
+    rotate_pending_ = true;
+    clearance_ = 1.0e9;
 }
 
 NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path, double dt,
@@ -299,6 +306,13 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
         scale = std::min(scale,
                          1.0 - curvature_ratio * (1.0 - params_.reduction_ratio_at_high_curvature));
     }
+    // 3.5) 贴墙降速：净空越小越慢（nav2 RPP 的 cost regulated scaling）。
+    //      只看曲率不够——直道但贴着墙走，同样一点误差就蹭。
+    if (params_.cost_scaling_dist > 1e-6 && clearance_ < params_.cost_scaling_dist) {
+        const double near_ratio =
+            clamp(clearance_ / params_.cost_scaling_dist, params_.cost_scaling_min_ratio, 1.0);
+        scale = std::min(scale, near_ratio);
+    }
     if (goal_distance < params_.approach_scaling_dist) {
         const double ratio =
             clamp(goal_distance / std::max(1e-6, params_.approach_scaling_dist), 0.0, 1.0);
@@ -359,6 +373,22 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
         const double speed = std::hypot(desired.vx, desired.vy);
         // 4.5 已经转成车体系，所以这里 atan2 出来的就是"车头 → 前视点"的夹角。
         const double heading_error = std::atan2(desired.vy, desired.vx);
+        // 起步先原地转向：车头离路径方向太远时只转不走（nav2 RPP 的 rotate_to_heading）。
+        // 差速车一边转一边往前蹭会蹭出大弧——2026-12-02 掉头那次偏出 0.67 m。
+        if (params_.rotate_to_heading && rotate_pending_) {
+            if (std::fabs(heading_error) > params_.rotate_to_heading_min_angle) {
+                desired.vx = 0.0;
+                desired.vy = 0.0;
+                desired.omega = clamp(std::copysign(params_.rotate_to_heading_omega, heading_error),
+                                      -params_.max_omega, params_.max_omega);
+                last_command_ = desired;
+                last_scale_ = 0.0;
+                has_last_ = true;
+                *out = desired;
+                return NavError::kNone;
+            }
+            rotate_pending_ = false; // 已经转进阈值，这一刻起正常跟线
+        }
         const double forward = speed * std::max(0.0, std::cos(heading_error));
         desired.vx = forward;
         desired.vy = 0.0;

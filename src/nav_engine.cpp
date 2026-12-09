@@ -68,11 +68,11 @@ bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
         }
     }
     if (entry == nullptr) {
-        return false;  // 这条路径不进隧道
+        return false; // 这条路径不进隧道
     }
     const double distance = std::hypot(entry->x - here.x, entry->y - here.y);
     if (distance > 3.5 || distance < 0.5) {
-        return false;  // 还远；或太近、没有转身的余地
+        return false; // 还远；或太近、没有转身的余地
     }
     // 通道走向：入口后面那个路径点的方向（比拿车的位置猜符号稳）
     const Pose2* next = nullptr;
@@ -98,7 +98,7 @@ bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
     constexpr double kEnterRad = 12.0 * 3.14159265358979323846 / 180.0;
     constexpr double kExitRad = 5.0 * 3.14159265358979323846 / 180.0;
     if (std::fabs(error) < kEnterRad) {
-        return false;  // 误差不大（含已对正的情况），正常跟就行，别抖
+        return false; // 误差不大（含已对正的情况），正常跟就行，别抖
     }
     const double gain = controller_.params().heading_gain;
     const double limit = controller_.params().max_omega;
@@ -213,6 +213,80 @@ double NavEngine::local_clearance(const CostmapView& map, const Vec2& point) con
         }
     }
     return best == std::numeric_limits<double>::max() ? options_.robot_radius * 2.0 : best;
+}
+
+bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) const {
+    // 精确判定：把方壳看成一个旋转矩形，扫它 AABB 里的每个格子，做"格心是否在矩形内"。
+    //
+    // 为什么不用几点采样：墙的**角**可以从采样点之间捅进方壳内部而一个点都不碰
+    // （四角 + 四边中点之间有 0.32 m 的空档，最多能捅进 0.16 m）。2026-12-02 反方向
+    // 实跑就是这样——引擎说能走、驱动说被挡，车一路挤进死角。
+    const double half = std::max(0.0, options_.footprint_half_width);
+    const double c = std::cos(pose.yaw);
+    const double s = std::sin(pose.yaw);
+    const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
+    const double res = map.resolution();
+
+    int ix0 = 0;
+    int iy0 = 0;
+    int ix1 = 0;
+    int iy1 = 0;
+    if (!map.world_to_grid(Vec2{pose.x - reach, pose.y - reach}, &ix0, &iy0) ||
+        !map.world_to_grid(Vec2{pose.x + reach, pose.y + reach}, &ix1, &iy1)) {
+        return true; // 车身压到图外，当墙
+    }
+    ix0 = std::max(0, ix0);
+    iy0 = std::max(0, iy0);
+    ix1 = std::min(map.width() - 1, ix1);
+    iy1 = std::min(map.height() - 1, iy1);
+
+    for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            if (map.cost_at(ix, iy) != kCostLethal) {
+                continue;
+            }
+            // 格心（含半格容差）到车体系，再看在不在方壳里。
+            Vec2 center{};
+            if (!map.grid_to_world(ix, iy, &center)) {
+                continue;
+            }
+            const double dx = center.x - pose.x;
+            const double dy = center.y - pose.y;
+            const double lx = c * dx + s * dy;
+            const double ly = -s * dx + c * dy;
+            // 把格子当成半格大小的方块，只要和方壳有交叠就算压上（保守半格）。
+            if (std::fabs(lx) <= half + res * 0.5 && std::fabs(ly) <= half + res * 0.5) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
+                                  const VelocityCommand& cmd) const {
+    const double horizon = options_.collision_horizon_s;
+    if (!(horizon > 0.0)) {
+        return 1.0;
+    }
+    const double step = std::max(0.02, options_.collision_step_s);
+    const int steps = std::max(1, static_cast<int>(std::ceil(horizon / step)));
+    Pose2 p = pose;
+    for (int i = 1; i <= steps; ++i) {
+        // 差速车：先转再走（和仿真/实车的一阶近似一致）。
+        p.yaw = normalize_angle(p.yaw + cmd.omega * step);
+        p.x += cmd.vx * std::cos(p.yaw) * step;
+        p.y += cmd.vx * std::sin(p.yaw) * step;
+        if (footprint_blocked(map, p)) {
+            const double free_ratio = static_cast<double>(i - 1) / static_cast<double>(steps);
+            // 剩下的余量还不够挪过一个手指宽：这一帧就别再往前挤了，交给恢复行为。
+            if (std::fabs(cmd.vx) * horizon * free_ratio < 0.05) {
+                return 0.0;
+            }
+            return free_ratio;
+        }
+    }
+    return 1.0;
 }
 
 bool NavEngine::segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const {
@@ -484,6 +558,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         std::min(options_.robot_radius * options_.guard_ratio_max,
                  std::max(options_.robot_radius * options_.guard_floor_ratio, here_clear * 0.8));
     build_guard_map(map, guard_radius);
+    controller_.set_clearance(here_clear); // 贴墙降速用：净空越小越慢
     const double scales[4] = {1.0, 0.65, 0.4, 0.2};
     VelocityCommand chosen{};
     bool safe_found = false;
@@ -494,13 +569,12 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         if (err != NavError::kNone) {
             continue;
         }
-        const Vec2 here{pose.x, pose.y};
-        const double v = std::hypot(candidate.vx, candidate.vy);
-        const double horizon = std::max(0.10, v * options_.preview_time_s);
-        const double scale_dir = v > 1e-9 ? horizon / v : 0.0;
-        const Vec2 ahead{pose.x + candidate.vx * scale_dir, pose.y + candidate.vy * scale_dir};
-        if (segment_clear(guard_, here, ahead)) {
+        // 沿指令弧 + 车身方块预演：按"能安全走多远"给速度（nav2 RPP 的时间-碰撞比例）。
+        const double factor = arc_free_factor(map, pose, candidate);
+        if (factor > 0.0) {
             chosen = candidate;
+            chosen.vx *= factor;
+            chosen.vy *= factor;
             safe_found = true;
             break;
         }
@@ -535,8 +609,8 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                 if (controller_.params().differential_drive) {
                     // 差速底盘没有横向自由度：把「退」投影到车头方向，投影为负就倒车。
                     // 原实现直接发 vx/vy，差速车会把 vy 丢掉——侧向那次等于没动。
-                    const double along = best_dir.x * std::cos(pose.yaw) +
-                                         best_dir.y * std::sin(pose.yaw);
+                    const double along =
+                        best_dir.x * std::cos(pose.yaw) + best_dir.y * std::sin(pose.yaw);
                     const double vx = (std::fabs(along) > 0.2) ? speed * along : -speed * 0.6;
                     *out = VelocityCommand{vx, 0.0, 0.0};
                 } else {

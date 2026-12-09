@@ -66,12 +66,14 @@ diesel::nav::Costmap make_demo_map() {
 
 void print_usage() {
     std::printf(
-        "用法: nav_demo [--yaml FILE] [--goal-x X] [--goal-y Y] [--params YAML] [--robot YAML]\n"
-        "               [--regions FILE]\n"
+        "用法: nav_demo [--yaml FILE] [--start-x X] [--start-y Y] [--start-yaw RAD]\n"
+        "               [--goal-x X] [--goal-y Y] [--params YAML] [--robot YAML]\n"
+        "               [--regions FILE] [--dump-path CSV]\n"
         "  默认用内置演示地图（4 m x 3 m，中间一堵墙留口）。\n"
         "  --params   通用参数文件（如 config/shared.yaml）\n"
         "  --robot    车种覆盖文件（如 config/rmul_2027.yaml），叠加在 --params 之上\n"
-        "  --regions  区域表（隧道 / 通道，标成偏好）\n");
+        "  --regions  区域表（隧道 / 通道，标成偏好）\n"
+        "  --dump-path 把规划出的路径写成 CSV（x,y），给 plan-check.py 做方壳校验\n");
 }
 
 } // namespace
@@ -83,6 +85,10 @@ int main(int argc, char** argv) {
     std::string params_path;
     std::string robot_path;
     std::string regions_path;
+    std::string dump_path;
+    double start_x = 0.5;
+    double start_y = 0.5;
+    double start_yaw = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -92,6 +98,14 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--yaml" && has_value) {
             yaml_path = argv[++i];
+        } else if (arg == "--start-x" && has_value) {
+            start_x = std::atof(argv[++i]);
+        } else if (arg == "--start-y" && has_value) {
+            start_y = std::atof(argv[++i]);
+        } else if (arg == "--start-yaw" && has_value) {
+            start_yaw = std::atof(argv[++i]);
+        } else if (arg == "--dump-path" && has_value) {
+            dump_path = argv[++i];
         } else if (arg == "--goal-x" && has_value) {
             goal_x = std::atof(argv[++i]);
         } else if (arg == "--goal-y" && has_value) {
@@ -158,7 +172,7 @@ int main(int argc, char** argv) {
                     params.engine.max_replans, params_path.c_str(), robot_path.empty() ? "" : " + ",
                     robot_path.c_str());
     }
-    const diesel::nav::Pose2 start{0.5, 0.5, 0.0};
+    const diesel::nav::Pose2 start{start_x, start_y, start_yaw};
     diesel::nav::NavGoal goal;
     goal.pose = diesel::nav::Pose2{goal_x, goal_y, 0.0};
 
@@ -170,6 +184,20 @@ int main(int argc, char** argv) {
     std::printf("地图 %.2f x %.2f m，起点 (%.2f, %.2f)，目标 (%.2f, %.2f)，路径 %zu 点\n",
                 map->width() * map->resolution(), map->height() * map->resolution(), start.x,
                 start.y, goal.pose.x, goal.pose.y, engine.path().size());
+
+    if (!dump_path.empty()) {
+        std::FILE* out = std::fopen(dump_path.c_str(), "w");
+        if (out == nullptr) {
+            std::printf("路径导出失败，打不开 %s\n", dump_path.c_str());
+        } else {
+            std::fprintf(out, "x,y\n");
+            for (const auto& p : engine.path()) {
+                std::fprintf(out, "%.4f,%.4f\n", p.x, p.y);
+            }
+            std::fclose(out);
+            std::printf("路径已导出：%s（%zu 点）\n", dump_path.c_str(), engine.path().size());
+        }
+    }
 
     diesel::nav::Pose2 pose = start;
     double travelled = 0.0;

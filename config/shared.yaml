@@ -92,3 +92,18 @@ pursuit.stanley_speed_floor: 0.30
 pursuit.heading_gain: 2.0
 pursuit.max_omega: 2.0
 pursuit.heading_tolerance: 0.05
+
+# —— 照 nav2 RPP 搬过来的两个行为（2026-12-02）——
+# 起步先原地转向：车头离路径方向差得多时只转不走，转进阈值再出发。
+# 差速车一边转一边往前蹭会蹭出大弧（实测掉头那次偏出 0.67 m）。
+pursuit.rotate_to_heading: false
+pursuit.rotate_to_heading_min_angle: 0.785
+pursuit.rotate_to_heading_omega: 1.2
+# 贴墙降速：车身净空小于该距离时线性降速，最低降到 min_ratio 倍。
+# 窄缝里全速走，任何一点跟踪误差都会变成碰撞。
+pursuit.cost_scaling_dist: 0.60
+pursuit.cost_scaling_min_ratio: 0.35
+# 沿指令弧做车身方块碰撞预演（照 nav2 RPP 的 use_collision_detection）：
+# 0.6 s 能提前看见约 0.54 m；撞了按 1 / 0.75 / 0.5 / 0.25 / 0 逐级降速。
+engine.collision_horizon_s: 0.6
+engine.collision_step_s: 0.1

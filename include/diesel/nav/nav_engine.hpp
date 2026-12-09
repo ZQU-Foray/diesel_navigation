@@ -41,6 +41,12 @@ class NavEngine {
         /// 默认取 **0.32**（半宽 + 约 23 mm 余量）——比它小就等于让车贴着墙走；
         /// 取到 0.42（外接圆，能原地转）时 0.8 m 宽的隧道就过不去了。
         double robot_radius{0.32};
+        /// 车身方块的**实测半宽**（米）：碰撞预演按它判（593 mm 车 → 0.2965）。
+        ///
+        /// **不要拿 `robot_radius` 顶**：那是圆盘口径（半宽 + 约 23 mm 余量）。方壳在 45° 时
+        /// 角点在 0.2965×√2 = 0.419 m，用 0.32 算就是 0.4525 m——多出来的 3.4 cm 会把
+        /// 规划线本来留的余量吃光，车会"明明线能过、却一动也不动"（2026-12-02 实测）。
+        double footprint_half_width{0.2965};
         /// 膨胀层的**外半径与内半径之比**：规划图按 `radius` 内切、外到 `radius * span` 衰减。
         ///
         /// 只留 1.2 时，"贵"的只有贴着致死带那 0.064 m（0.32 → 0.384）——A\* 于是贴着安全线拉直线，
@@ -61,6 +67,13 @@ class NavEngine {
         double preview_time_s{0.15};
         /// 撞上去就按这个比例减速（爬行），还不行为零速并重规划。
         double creep_scale{0.25};
+        /// 沿指令弧做车身碰撞预演的时间长度（秒）。0 = 退回旧的「单点 + 圆盘护栏」检查。
+        ///
+        /// 0.6 s 的依据：0.9 m/s 下能提前看见 0.54 m，比「投影 0.15 s（0.13 m）」多出四倍
+        /// 刹车距离；再长会把"远处还早着的拐角"也算成阻塞，车会无谓地停。
+        double collision_horizon_s{0.6};
+        /// 碰撞预演的时间步长（秒）：0.1 s 足够，再小只是多算。
+        double collision_step_s{0.1};
         /// 到点判定的朝向容差（弧度），只在 `NavGoal::require_heading` 为真时用。
         double heading_tolerance{0.05};
         /// 护栏膨胀的上限（× 车体半径）：正常情况按它留余量。
@@ -159,6 +172,17 @@ class NavEngine {
 
     /// 从 `a` 到 `b` 这一段（按格子采样）是否没有致死/未知格。
     bool segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const;
+
+    /// 这个位姿下，车身方块压到障碍了吗（9 点采样：四角 + 四边中点 + 中心）。
+    /// 半宽取 `options_.robot_radius`（0.32 ≥ 实测半宽 0.2965，含 2 cm 余量）。
+    bool footprint_blocked(const CostmapView& map, const Pose2& pose) const;
+
+    /// 按 (vx, omega) 从 pose 推演，返回**这一帧能安全走多远**（占 `collision_horizon_s` 的比例）。
+    ///
+    /// 1.0 = 整段弧都安全；0.0 = 一动就压墙（此时该停下让恢复行为接管）。
+    /// 用比例而不是"几档速度"，是因为离散档会让车在 0.9 倍和 0.5 倍之间反复跳。
+    double arc_free_factor(const CostmapView& map, const Pose2& pose,
+                           const VelocityCommand& cmd) const;
 
     /// 车到路径的最短距离（用于偏离判定）。
     double distance_to_path(const Pose2& pose) const;

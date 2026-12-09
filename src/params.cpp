@@ -126,6 +126,15 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.stall_progress_m") {
         return read_number(key, value, &p.engine.stall_progress_m, parse_double, ctx);
     }
+    if (key == "engine.footprint_half_width") {
+        return read_number(key, value, &p.engine.footprint_half_width, parse_double, ctx);
+    }
+    if (key == "engine.collision_horizon_s") {
+        return read_number(key, value, &p.engine.collision_horizon_s, parse_double, ctx);
+    }
+    if (key == "engine.collision_step_s") {
+        return read_number(key, value, &p.engine.collision_step_s, parse_double, ctx);
+    }
     if (key == "engine.preview_time_s") {
         return read_number(key, value, &p.engine.preview_time_s, parse_double, ctx);
     }
@@ -207,6 +216,21 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "pursuit.stanley") {
         return read_number(key, value, &p.pursuit.stanley, parse_bool, ctx);
     }
+    if (key == "pursuit.rotate_to_heading") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading, parse_bool, ctx);
+    }
+    if (key == "pursuit.rotate_to_heading_min_angle") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading_min_angle, parse_double, ctx);
+    }
+    if (key == "pursuit.rotate_to_heading_omega") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading_omega, parse_double, ctx);
+    }
+    if (key == "pursuit.cost_scaling_dist") {
+        return read_number(key, value, &p.pursuit.cost_scaling_dist, parse_double, ctx);
+    }
+    if (key == "pursuit.cost_scaling_min_ratio") {
+        return read_number(key, value, &p.pursuit.cost_scaling_min_ratio, parse_double, ctx);
+    }
     if (key == "pursuit.stanley_gain") {
         return read_number(key, value, &p.pursuit.stanley_gain, parse_double, ctx);
     }
@@ -268,6 +292,29 @@ bool validate_params(const NavParams& params, std::string* error) {
     }
     if (params.engine.guard_floor_ratio > params.engine.guard_ratio_max) {
         return bad("engine.guard_floor_ratio 不能大于 guard_ratio_max（否则上限不起作用）");
+    }
+    if (!(params.engine.footprint_half_width > 0.0)) {
+        return bad("engine.footprint_half_width 必须为正（实测半宽 0.2965）");
+    }
+    if (!(params.engine.collision_horizon_s >= 0.0)) {
+        return bad("engine.collision_horizon_s 不能为负");
+    }
+    if (!(params.engine.collision_step_s > 0.0)) {
+        return bad("engine.collision_step_s 必须为正");
+    }
+    if (!(params.pursuit.rotate_to_heading_min_angle > 0.0 &&
+          params.pursuit.rotate_to_heading_min_angle < 3.14159265)) {
+        return bad("pursuit.rotate_to_heading_min_angle 必须落在 (0, π)");
+    }
+    if (!(params.pursuit.rotate_to_heading_omega > 0.0)) {
+        return bad("pursuit.rotate_to_heading_omega 必须为正");
+    }
+    if (!(params.pursuit.cost_scaling_dist >= 0.0)) {
+        return bad("pursuit.cost_scaling_dist 不能为负");
+    }
+    if (!(params.pursuit.cost_scaling_min_ratio > 0.0 &&
+          params.pursuit.cost_scaling_min_ratio <= 1.0)) {
+        return bad("pursuit.cost_scaling_min_ratio 必须落在 (0, 1]");
     }
     if (!(params.engine.inflation_span >= 1.0)) {
         return bad("engine.inflation_span 必须 ≥ 1（外半径不能小于内切半径）");
