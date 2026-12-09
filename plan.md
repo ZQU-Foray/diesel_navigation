@@ -90,3 +90,18 @@ Commit: （首次提交）
 - [x] `test/nav_guards_test.cpp`：12 组断言，进 `ctest`
 - [x] 顺手修掉 `apps/nav_region_fuzz.cpp` 在 `ef9d88c` 里的整文件乱码（`heat_hit` 被注释掉，分支上编不过）
 - [ ] `NavigateToGoal` Action：等 `diesel_interfaces` 冻结契约（不在本仓可解范围）
+
+### 复验（2026-12-09，从零构建，不复用旧二进制）
+
+| 判据 | 结果 |
+|---|---|
+| 位姿超时 + `has_pose_` 复位 | ✅ 进程内 243 ms / 仿真 47 ms 归零 |
+| `pose_valid=false` 停 | ✅ 60 ms / 47 ms 归零 + 1 条上报 |
+| 目标帧校验 | ✅ `frame_id="odom"` 目标 0 运动 |
+| 目标时间戳校验 | ✅ 10 s 前的目标被拒；同点换新鲜戳即动（1.771 m/s） |
+| 失效上报 `nav/status` | ✅ 每个场景各 1 条 ERROR |
+| 动态障碍接入 | ✅ 自造一帧 0.6 m 障碍 → 日志 `障碍 1`、速度 1.771→0.423（上游 L3 仍待真雷达） |
+| 压测工具乱码修复 | ✅ 从零编译通过；20 任务，热力 CSV 54 行 |
+| `ctest` | ✅ 10/10 |
+
+验收脚本：`ros/sim_acceptance.py`、`ros/verify_extra.py`（跑法见 README）。

@@ -195,6 +195,18 @@ python3 ros/smoke_nav_node.py     # 5 秒内收到 |v| > 0.1 m/s 即 PASS
 > **还没接的**：TF 树（位姿仍直接吃 `odom`，定位的 `pose` 只当放行条件）、
 > `diesel_vision` 的语义标签、参数动态重配。这些等上游接口定了再接，不然接口会返工。
 
+### 仿真验收脚本（手动跑，先起 `navigation_sim.launch.py`）
+
+```bash
+export NAV_WS_SETUP=~/ws/install/setup.bash    # 仿真所在工作区，默认就是它
+export NAV_NODE_BIN=install/diesel_navigation/lib/diesel_navigation/nav_node
+python3 ros/sim_acceptance.py   # A 断 odom / B 错帧 / C 正帧 / D pose_valid
+python3 ros/verify_extra.py     # ② 过期目标被拒、④ 动态障碍真的进代价图
+```
+
+> 本机踩过的坑：这台 WSL 上 Fast DDS 的**数据面**不通（discovery 能看到端点、消息收不到），
+> 换 `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` 才通；两个脚本里已经内置这个环境变量。
+
 ## 依赖
 
 | 类型 | 依赖 |
