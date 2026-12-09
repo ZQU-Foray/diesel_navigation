@@ -59,7 +59,8 @@ double project_param(const Vec2& a, const Vec2& b, const Vec2& p) {
 /// 从 `from` 沿路径向前走 `lookahead` 米，返回那个点（路径不够长就给终点）。
 /// @note 必须先找"车在路径上的位置"再往前走；从 path[0] 起算会让车过了目标点就倒车
 ///       （2026-11-03 审计 PC-1，实测只走到 1.365 m）。
-Vec2 lookahead_point(const Path& path, const Vec2& from, double lookahead) {
+Vec2 lookahead_point(const Path& path, const Vec2& from, double lookahead, double s_hint = -1.0,
+                     double* out_s = nullptr, double* out_cross = nullptr) {
     // 1) 各段累计弧长
     const size_t n = path.size();
     std::vector<double> cum(n, 0.0);
@@ -68,9 +69,18 @@ Vec2 lookahead_point(const Path& path, const Vec2& from, double lookahead) {
     }
 
     // 2) 找车投影到路径上的弧长 s0
+    //
+    //    有 `s_hint` 时只在上次进度附近找（只许往前看、不许往回跳）：
+    //    全局投影在弯道旁会跳段，前视点来回翻，车就原地甩（2026-12-04 实测卡死）。
     double s0 = 0.0;
     double best = std::numeric_limits<double>::max();
+    const double kWindowBack = 0.60;
+    const double kWindowAhead = 1.50;
     for (size_t i = 0; i + 1 < n; ++i) {
+        if (s_hint >= 0.0 &&
+            (cum[i + 1] < s_hint - kWindowBack || cum[i] > s_hint + kWindowAhead)) {
+            continue;
+        }
         const Vec2 a{path[i].x, path[i].y};
         const Vec2 b{path[i + 1].x, path[i + 1].y};
         const double t = project_param(a, b, from);
@@ -80,6 +90,33 @@ Vec2 lookahead_point(const Path& path, const Vec2& from, double lookahead) {
             best = d2;
             s0 = cum[i] + t * distance(a, b);
         }
+    }
+
+    if (s_hint >= 0.0 && best == std::numeric_limits<double>::max()) {
+        // 窗口里一格都没扫到（换路径了 / hint 太旧）：退回全局投影。
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const Vec2 a{path[i].x, path[i].y};
+            const Vec2 b{path[i + 1].x, path[i + 1].y};
+            const Vec2 ab{b.x - a.x, b.y - a.y};
+            const double len2 = ab.x * ab.x + ab.y * ab.y;
+            if (len2 < 1e-12) {
+                continue;
+            }
+            const double t =
+                clamp(((from.x - a.x) * ab.x + (from.y - a.y) * ab.y) / len2, 0.0, 1.0);
+            const Vec2 p{a.x + ab.x * t, a.y + ab.y * t};
+            const double d = distance(from, p);
+            if (d < best) {
+                best = d;
+                s0 = cum[i] + t * (cum[i + 1] - cum[i]);
+            }
+        }
+    }
+    if (out_s != nullptr) {
+        *out_s = s0;
+    }
+    if (out_cross != nullptr) {
+        *out_cross = best; // 车到路径的横向距离（best 就是投影距离）
     }
 
     // 3) 沿弧长 s0 + lookahead 取点
@@ -131,6 +168,7 @@ void PursuitController::reset() {
     has_last_ = false;
     // 新路径 = 重新起步：先允许一次原地转向，净空按未知处理（等引擎告知）。
     rotate_pending_ = true;
+    progress_s_ = -1.0;
     clearance_ = 1.0e9;
 }
 
@@ -290,7 +328,21 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
     if (!has_last_) {
         lookahead = params_.lookahead_min * lookahead_scale_;
     }
-    const Vec2 target = lookahead_point(path, current, lookahead);
+    // 先按当前前视取一次，顺便拿到横向偏差。
+    double s0 = -1.0;
+    double cross = 0.0;
+    Vec2 target = lookahead_point(path, current, lookahead, progress_s_, &s0, &cross);
+
+    // 前视不许短于横向偏差的 1.6 倍：否则前视点会跑到车的正侧方（航向差≈90°），
+    // vx = v·cos(90°) ≈ 0，车原地打转出不来（2026-12-04 实测卡死）。
+    const double lateral_floor = std::min(params_.lookahead_max, 1.6 * cross);
+    if (lateral_floor > lookahead) {
+        lookahead = lateral_floor;
+        target = lookahead_point(path, current, lookahead, progress_s_, &s0, &cross);
+    }
+    if (s0 >= 0.0) {
+        progress_s_ = s0; // 记住走到哪儿了，下一帧只在这附近找（不许往回跳）
+    }
 
     // 2) 期望方向
     const double dx = target.x - current.x;
@@ -375,8 +427,14 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
         const double heading_error = std::atan2(desired.vy, desired.vx);
         // 起步先原地转向：车头离路径方向太远时只转不走（nav2 RPP 的 rotate_to_heading）。
         // 差速车一边转一边往前蹭会蹭出大弧——2026-12-02 掉头那次偏出 0.67 m。
+        // 回滞：超过 45° 进"原地转"模式，转进 36° 才算转完——不然在阈值上会抖。
+        const double rotate_in = params_.rotate_to_heading_min_angle;
+        const double rotate_out = params_.rotate_to_heading_min_angle * 0.8;
+        if (params_.rotate_to_heading && !rotate_pending_ && std::fabs(heading_error) > rotate_in) {
+            rotate_pending_ = true; // 走到一半航向又歪了：重新进原地转，别硬蹭
+        }
         if (params_.rotate_to_heading && rotate_pending_) {
-            if (std::fabs(heading_error) > params_.rotate_to_heading_min_angle) {
+            if (std::fabs(heading_error) > rotate_out) {
                 desired.vx = 0.0;
                 desired.vy = 0.0;
                 desired.omega = clamp(std::copysign(params_.rotate_to_heading_omega, heading_error),

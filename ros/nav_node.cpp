@@ -226,6 +226,15 @@ class NavNode : public rclcpp::Node {
                 cmd = geometry_msgs::msg::Twist{};
             }
         }
+
+        // 诊断：每秒一行。卡住时靠这三个数分开"引擎判压墙"和"控制器不给前进"。
+        static int dbg = 0;
+        if (++dbg % 20 == 0) {
+            RCLCPP_INFO(get_logger(),
+                        "dbg (%.2f, %.2f, %+5.0f°)  cmd(v %+.3f w %+.2f)  弧比例 %.2f", pose_.x,
+                        pose_.y, pose_.yaw * 57.29578, cmd.linear.x, cmd.angular.z,
+                        engine_->last_arc_factor());
+        }
         cmd_pub_->publish(cmd);
     }
 

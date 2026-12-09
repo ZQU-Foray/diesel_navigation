@@ -225,7 +225,6 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) con
     const double c = std::cos(pose.yaw);
     const double s = std::sin(pose.yaw);
     const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
-    const double res = map.resolution();
 
     int ix0 = 0;
     int iy0 = 0;
@@ -254,8 +253,10 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) con
             const double dy = center.y - pose.y;
             const double lx = c * dx + s * dy;
             const double ly = -s * dx + c * dy;
-            // 把格子当成半格大小的方块，只要和方壳有交叠就算压上（保守半格）。
-            if (std::fabs(lx) <= half + res * 0.5 && std::fabs(ly) <= half + res * 0.5) {
+            // 只判格心（和 nav2 的 footprint costmap 同口径）。
+            // 原来这里额外加了 res*0.5：等于把方壳每边放大 1.25 cm、对角多 1.8 cm，
+            // 在净空 0.438 m 的地方（方壳对角 0.419）就误判成压墙，车被冻住。
+            if (std::fabs(lx) <= half && std::fabs(ly) <= half) {
                 return true;
             }
         }
@@ -337,6 +338,7 @@ void NavEngine::set_external_path(const Path& path) {
         return;
     }
     path_ = path;
+    external_mode_ = true;
     goal_.pose = path.back();
     goal_.require_heading = false;
     goal_.xy_tolerance = 0.20;
@@ -352,6 +354,7 @@ void NavEngine::set_external_path(const Path& path) {
 
 NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const Pose2& pose) {
     goal_ = goal;
+    external_mode_ = false; // 走回自己规划的模式
     replans_ = 0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;
@@ -522,7 +525,8 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     }
 
     // 2) 偏离路径太远 → 重规划（贴着旧路径硬走只会越走越偏）。
-    if (path_.size() >= 2 && distance_to_path(pose) > options_.deviation_replan_dist) {
+    if (!external_mode_ && path_.size() >= 2 &&
+        distance_to_path(pose) > options_.deviation_replan_dist) {
         const NavError error = replan(map, pose);
         if (error != NavError::kNone) {
             return error;
@@ -537,7 +541,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         has_baseline_ = true;
     } else {
         stall_timer_s_ += dt;
-        if (stall_timer_s_ >= options_.stall_window_s) {
+        if (stall_timer_s_ >= options_.stall_window_s && !external_mode_) {
             last_error_ = NavError::kProgressStalled;
             const NavError error = replan(map, pose);
             if (error != NavError::kNone) {
@@ -571,6 +575,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         }
         // 沿指令弧 + 车身方块预演：按"能安全走多远"给速度（nav2 RPP 的时间-碰撞比例）。
         const double factor = arc_free_factor(map, pose, candidate);
+        last_arc_factor_ = factor;
         if (factor > 0.0) {
             chosen = candidate;
             chosen.vx *= factor;

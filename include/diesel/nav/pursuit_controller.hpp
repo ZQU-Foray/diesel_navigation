@@ -94,6 +94,14 @@ struct PursuitParams {
     /// **注意**：它改善的是「跟随精度」，不直接提高「离墙距离」——后者靠 `robot_radius`
     /// 与 `inflation_span`。按实测车体 0.32 m 重跑，十组最大跟踪误差 0.185 m。
     double lookahead_corner_ratio{0.35};
+    /// 前视下限与横向偏差的倍数：`L ≥ gain × 横向偏差`（默认 1.6）。
+    ///
+    /// 为什么：车离线 e、前视 L 时，前视点相对车头的偏角 ≈ atan(e / L)。
+    /// L 太短（拐角会把前视压到 0.15 m）而 e 有 0.28 m 时，这个角接近 90°，
+    /// `vx = v·cos(90°) ≈ 0`——车只会原地打转（2026-12-04 实测）。
+    /// 1.6 倍时同样偏差只给 32°（cos 0.85），车会一边前进一边收敛。
+    double lookahead_lateral_gain{1.6};
+
     /// 估计曲率时向前/向后看的距离（米）。
     double curvature_forward_dist{0.7};
 
@@ -164,6 +172,9 @@ class PursuitController : public LocalController {
     double clearance_{1.0e9};
     /// 是否还欠一次「起步原地转向」：reset() 时置 true，转进阈值后清掉。
     bool rotate_pending_{true};
+    /// 车在路径上的弧长进度（米）；-1 = 还没定位过。
+    /// 只许往前推进，投影窗口靠它收窄，避免弯道旁"跳段"导致前视点来回翻。
+    double progress_s_{-1.0};
 };
 
 } // namespace nav

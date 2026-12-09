@@ -131,6 +131,11 @@ class NavEngine {
     Options& options() {
         return options_;
     }
+
+    /// 最近一帧「弧预演」给出的速度比例（1 = 完全安全，0 = 一动就压墙）。诊断用。
+    double last_arc_factor() const {
+        return last_arc_factor_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -210,6 +215,10 @@ class NavEngine {
     double best_goal_distance_{0.0};
     double stall_timer_s_{0.0};
     bool has_baseline_{false};
+    /// 外部路径模式：只跟外面给的线，不自己重规划（停滞/偏离都不换规划器）。
+    bool external_mode_{false};
+    /// 最近一帧弧预演的比例（诊断用，不参与控制）。
+    double last_arc_factor_{1.0};
 };
 
 } // namespace nav
