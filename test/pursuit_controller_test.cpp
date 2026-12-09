@@ -375,6 +375,47 @@ void test_clearance_scaling_slows_down() {
     check(hug_cmd.vx > 1e-3, "clearance: never stalls completely");
 }
 
+/// Stanley 横向项的**符号**：车在线的左边要往右修，反之亦然。
+///
+/// 2026-12-04 实测踩到的就是这个：符号反了，横向项把车往线的外侧推，
+/// 车一边爬一边远离线，最后被碰撞预演按到 0.117 m/s。这种错纯靠跑车很难看出来
+/// （看上去"在动、也在转"），必须用单测钉死。
+void test_stanley_cross_track_sign() {
+    diesel::nav::PursuitParams params;
+    params.stanley = true;
+    params.differential_drive = true;
+    params.stanley_gain = 1.0;
+    params.stanley_speed_floor = 0.35;
+    params.heading_gain = 2.5;
+
+    diesel::nav::Path path;
+    for (int i = 0; i <= 100; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0}); // 沿 +x 的直线
+    }
+
+    // 车在线的左侧（y > 0）、车头已经和线平行 → 该往右（负 omega）修。
+    diesel::nav::PursuitController left(params);
+    diesel::nav::VelocityCommand cmd_left;
+    check(left.compute(diesel::nav::Pose2{1.00, 0.30, 0.0}, path, 0.05, &cmd_left) ==
+              diesel::nav::NavError::kNone,
+          "stanley: left ok");
+    check(cmd_left.omega < -1e-3, "stanley: car on the left steers right");
+
+    // 车在线的右侧（y < 0）→ 该往左（正 omega）修。
+    diesel::nav::PursuitController right(params);
+    diesel::nav::VelocityCommand cmd_right;
+    check(right.compute(diesel::nav::Pose2{1.00, -0.30, 0.0}, path, 0.05, &cmd_right) ==
+              diesel::nav::NavError::kNone,
+          "stanley: right ok");
+    check(cmd_right.omega > 1e-3, "stanley: car on the right steers left");
+
+    // 正好在线上、车头也正 → 不该有转向。
+    diesel::nav::PursuitController centred(params);
+    diesel::nav::VelocityCommand cmd_centre;
+    centred.compute(diesel::nav::Pose2{1.00, 0.0, 0.0}, path, 0.05, &cmd_centre);
+    check(std::fabs(cmd_centre.omega) < 1e-6, "stanley: no turn when on the line");
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +432,7 @@ int main() {
     test_command_is_in_body_frame();
     test_rotate_to_heading_before_moving();
     test_clearance_scaling_slows_down();
+    test_stanley_cross_track_sign();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

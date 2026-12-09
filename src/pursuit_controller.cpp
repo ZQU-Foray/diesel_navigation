@@ -175,27 +175,53 @@ void PursuitController::reset() {
 NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path, double dt,
                                             VelocityCommand* out) {
     // 1) 找路径上离车最近的线段，投影出「最近点 + 切线方向」
+    //
+    //    带进度窗口：只在上一帧进度的前后一小段里找，避免弯道旁在"弯前/弯后"之间跳
+    //    （纯追踪那条已经踩过这个坑，2026-12-04 实测卡死）。
+    std::vector<double> cum(path.size(), 0.0);
+    for (size_t i = 1; i < path.size(); ++i) {
+        cum[i] = cum[i - 1] +
+                 std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
+    }
     double best_dist = 1e9;
     Vec2 closest{};
     double tangent = pose.yaw;
-    for (size_t i = 1; i < path.size(); ++i) {
-        const Vec2 a{path[i - 1].x, path[i - 1].y};
-        const Vec2 b{path[i].x, path[i].y};
-        const double dx = b.x - a.x;
-        const double dy = b.y - a.y;
-        const double len2 = dx * dx + dy * dy;
-        if (len2 < 1e-12) {
-            continue;
+    double s0 = -1.0;
+    const double kWindowBack = 0.60;
+    const double kWindowAhead = 1.50;
+    auto scan = [&](bool use_window) -> bool {
+        best_dist = 1e9;
+        for (size_t i = 1; i < path.size(); ++i) {
+            if (use_window &&
+                (cum[i] < progress_s_ - kWindowBack || cum[i - 1] > progress_s_ + kWindowAhead)) {
+                continue;
+            }
+            const Vec2 a{path[i - 1].x, path[i - 1].y};
+            const Vec2 b{path[i].x, path[i].y};
+            const double dx = b.x - a.x;
+            const double dy = b.y - a.y;
+            const double len2 = dx * dx + dy * dy;
+            if (len2 < 1e-12) {
+                continue;
+            }
+            double tt = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
+            tt = clamp(tt, 0.0, 1.0);
+            const Vec2 p{a.x + dx * tt, a.y + dy * tt};
+            const double d = std::hypot(pose.x - p.x, pose.y - p.y);
+            if (d < best_dist) {
+                best_dist = d;
+                closest = p;
+                tangent = std::atan2(dy, dx);
+                s0 = cum[i - 1] + tt * (cum[i] - cum[i - 1]);
+            }
         }
-        double t = ((pose.x - a.x) * dx + (pose.y - a.y) * dy) / len2;
-        t = clamp(t, 0.0, 1.0);
-        const Vec2 p{a.x + dx * t, a.y + dy * t};
-        const double d = std::hypot(pose.x - p.x, pose.y - p.y);
-        if (d < best_dist) {
-            best_dist = d;
-            closest = p;
-            tangent = std::atan2(dy, dx);
-        }
+        return best_dist < 1e9;
+    };
+    if (!(progress_s_ >= 0.0 && scan(true))) {
+        scan(false); // 窗口里没有（刚换路径）：退回全局
+    }
+    if (s0 >= 0.0) {
+        progress_s_ = s0;
     }
 
     // 2) 横向偏差（带符号：车在路径左侧为正）
@@ -232,7 +258,10 @@ NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path,
 
     // 5) Stanley 转向律（低速分母加下限，防发散）
     const double v_floor = std::max(params_.stanley_speed_floor, 1e-3);
-    const double cross_term = std::atan2(params_.stanley_gain * cross_track, v_floor);
+    // 注意符号：`cross_track` 是「车在路径左侧为正」，而车在左侧时该往右修（omega 负），
+    // 所以这里取负。原来漏了这个负号，横向项等于把车往线的外侧推
+    // （2026-12-04 实测：车在线右下方、航向差 42°，却算出 omega≈0，车越走越偏）。
+    const double cross_term = std::atan2(-params_.stanley_gain * cross_track, v_floor);
     const double omega = clamp(params_.heading_gain * heading_error + cross_term,
                                -params_.max_omega, params_.max_omega);
 
@@ -240,6 +269,27 @@ NavError PursuitController::compute_stanley(const Pose2& pose, const Path& path,
     command.vx = speed;
     command.vy = 0.0;
     command.omega = omega;
+
+    // 航向差太大时先只转不走：Stanley 的横向项是给"基本对齐"用的，
+    // 差 90° 还往前顶就变成一边画弧一边冲（12-02 掉头那次就是这么偏出 0.67 m）。
+    if (params_.rotate_to_heading) {
+        const double rotate_in = params_.rotate_to_heading_min_angle;
+        const double rotate_out = params_.rotate_to_heading_min_angle * 0.8;
+        if (!rotate_pending_ && std::fabs(heading_error) > rotate_in) {
+            rotate_pending_ = true;
+        }
+        if (rotate_pending_ && std::fabs(heading_error) > rotate_out) {
+            command.vx = 0.0;
+            command.omega = clamp(std::copysign(params_.rotate_to_heading_omega, heading_error),
+                                  -params_.max_omega, params_.max_omega);
+            last_command_ = command;
+            last_scale_ = 0.0;
+            has_last_ = true;
+            *out = command;
+            return NavError::kNone;
+        }
+        rotate_pending_ = false;
+    }
     last_command_ = command;
     last_scale_ = 1.0;
     has_last_ = true;

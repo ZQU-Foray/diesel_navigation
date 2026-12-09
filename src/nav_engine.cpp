@@ -280,8 +280,9 @@ double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
         p.y += cmd.vx * std::sin(p.yaw) * step;
         if (footprint_blocked(map, p)) {
             const double free_ratio = static_cast<double>(i - 1) / static_cast<double>(steps);
-            // 剩下的余量还不够挪过一个手指宽：这一帧就别再往前挤了，交给恢复行为。
-            if (std::fabs(cmd.vx) * horizon * free_ratio < 0.05) {
+            // 只判"第一步就撞"：那种情况这一帧就该停，交给恢复行为。
+            // （原来还乘了 |vx|，速度一低就恒判死——车只要慢下来就再也走不动。）
+            if (free_ratio <= 0.0) {
                 return 0.0;
             }
             return free_ratio;
