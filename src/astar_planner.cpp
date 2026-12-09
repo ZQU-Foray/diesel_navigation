@@ -49,6 +49,13 @@ constexpr uint8_t kMaxInflatedCostRef = 252;
 /// 2% 是 2026-10-28 在 240x160 全自由图上试出来的上限——再大就会为了省两格而绕远。
 constexpr double kSmoothingCostSlack = 1.02;
 
+/// 起步放宽距离（米）：从起点出发的头这么长不判方壳。
+///
+/// 车贴墙停着时（实车与仿真都会），起点那一圈按方壳全是死的，A\* 会"原地无法出发"。
+/// 0.15 m ≈ 6 格，够把 593 方壳从墙边挪出来；再长就等于把"压墙起步"合法化了。
+/// 来源：2026-12-02 实测里贴墙起步的重叠量最大约 0.10 m，这里留 50% 余量。
+constexpr double kStartRelaxDist = 0.15;
+
 /// 8 邻接的行走代价权重：膨胀格更"贵"，但不禁止（禁止靠致死格）。
 double step_weight(uint8_t cost, double cost_weight, double prefer_weight) {
     if (cost == kCostLethal) {
@@ -79,12 +86,64 @@ double heuristic(int dx, int dy, double resolution) {
            resolution;
 }
 
+/// 车身方块（按 `yaw` 旋转）是否自由：AABB 内逐格判「格心是否落在方壳里」。
+///
+/// 口径与 `NavEngine::footprint_blocked` 完全一致——规划与执行必须是**同一把尺子**，
+/// 否则就会出现「规划说能走、碰撞预演说第一步就撞」（2026-12-02 实跑症状）。
+/// 为什么不用几点采样：墙的角能从采样点之间捅进方壳内部而不碰到任何一个点。
+/// @param half 方壳半宽（米）；调用方保证 > 0
+bool footprint_free(const CostmapView& map, const Vec2& center, double yaw, double half) {
+    const double c = std::cos(yaw);
+    const double s = std::sin(yaw);
+    // 旋转 45° 时角点最远：half × (|cos| + |sin|) 是 AABB 半边长（45° 取到 half × √2）。
+    const double reach = half * (std::fabs(c) + std::fabs(s));
+    int ix0 = 0;
+    int iy0 = 0;
+    int ix1 = 0;
+    int iy1 = 0;
+    if (!map.world_to_grid(Vec2{center.x - reach, center.y - reach}, &ix0, &iy0) ||
+        !map.world_to_grid(Vec2{center.x + reach, center.y + reach}, &ix1, &iy1)) {
+        return false; // 车身压到图外，当墙
+    }
+    ix0 = std::max(0, ix0);
+    iy0 = std::max(0, iy0);
+    ix1 = std::min(map.width() - 1, ix1);
+    iy1 = std::min(map.height() - 1, iy1);
+
+    // 半格容差：格心在方壳外、但格子边缘已经探进来时也判压墙（保守，宁可绕远）。
+    const double tol = map.resolution() * 0.5;
+    for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            const uint8_t cost = map.cost_at(ix, iy);
+            if (cost != kCostLethal && cost != kCostUnknown) {
+                continue;
+            }
+            Vec2 cell{};
+            if (!map.grid_to_world(ix, iy, &cell)) {
+                continue;
+            }
+            const double dx = cell.x - center.x;
+            const double dy = cell.y - center.y;
+            const double local_x = c * dx + s * dy;
+            const double local_y = -s * dx + c * dy;
+            if (std::fabs(local_x) <= half + tol && std::fabs(local_y) <= half + tol) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// 保守的视线检测：沿线取足够密的采样点，任何一点不可通行就当挡。
-bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to) {
+///
+/// @param half 方壳半宽；> 0 时每个采样点还按**该段方向**做一次旋转方壳校验——
+///             长捷径的朝向可能与原折线不同，只按格心判会把「斜穿窄口」放过去。
+bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to, double half) {
     const double dx = to.x - from.x;
     const double dy = to.y - from.y;
     const double length = std::sqrt(dx * dx + dy * dy);
     const double step = map.resolution() * 0.5;
+    const double yaw = (length > 1e-9) ? std::atan2(dy, dx) : 0.0;
     const int samples = std::max(2, static_cast<int>(std::ceil(length / std::max(1e-6, step))));
     for (int i = 0; i <= samples; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(samples);
@@ -95,6 +154,9 @@ bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to) {
             return false;
         }
         if (!map.passable(ix, iy)) {
+            return false;
+        }
+        if (half > 0.0 && !footprint_free(map, point, yaw, half)) {
             return false;
         }
     }
@@ -237,6 +299,16 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
 
         const int cx = current.index % width;
         const int cy = current.index / width;
+
+        // 方壳校验要按"这一条边的朝向"算，所以先把当前格的世界坐标取出来。
+        Vec2 current_world{};
+        const bool need_footprint = params_.footprint_half_width > 0.0;
+        if (need_footprint) {
+            if (!map.grid_to_world(cx, cy, &current_world)) {
+                continue;
+            }
+        }
+
         for (int k = 0; k < 8; ++k) {
             const int nx = cx + kDx[k];
             const int ny = cy + kDy[k];
@@ -262,6 +334,23 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                 }
             }
             const double step = (diagonal ? std::sqrt(2.0) : 1.0) * resolution;
+            // 方壳校验：按「当前格 → 邻格」的方向判一次。
+            // 轴对齐的边只要半宽，45° 的边要 half×√2——窄口于是"只许摆正进"。
+            // 起步放宽：贴墙停车时起点一圈按方壳全是死的，头 0.15 m 不判，先把车挪出来。
+            const bool relax_start =
+                g_score[static_cast<size_t>(current.index)] < kStartRelaxDist;
+            if (need_footprint && !relax_start) {
+                Vec2 neighbor_world{};
+                if (!map.grid_to_world(nx, ny, &neighbor_world)) {
+                    continue;
+                }
+                const double edge_yaw = std::atan2(neighbor_world.y - current_world.y,
+                                                   neighbor_world.x - current_world.x);
+                if (!footprint_free(map, neighbor_world, edge_yaw,
+                                    params_.footprint_half_width)) {
+                    continue;
+                }
+            }
             const double candidate =
                 g_score[static_cast<size_t>(current.index)] +
                 step * step_weight(cost, params_.cost_weight, params_.prefer_weight);
@@ -319,7 +408,8 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
             for (size_t next = anchor + 2; next < cells.size(); ++next) {
                 best_chain += segment_cost(map, cells[next - 1], cells[next], params_.cost_weight,
                                            params_.prefer_weight);
-                if (!line_of_sight(map, cells[anchor], cells[next])) {
+                if (!line_of_sight(map, cells[anchor], cells[next],
+                                   params_.footprint_half_width)) {
                     continue;
                 }
                 const double direct = segment_cost(map, cells[anchor], cells[next],

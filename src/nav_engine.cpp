@@ -402,6 +402,8 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
 
     build_safe_map(map);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
+    // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
+    planner_.set_footprint_half_width(options_.footprint_half_width);
     PlanningOptions options;
     NavError error = planner_.plan(safe_, pose, goal, options, out);
     if (error == NavError::kNone) {

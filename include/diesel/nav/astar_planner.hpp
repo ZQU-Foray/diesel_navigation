@@ -32,6 +32,14 @@ struct AstarParams {
     bool smooth{true};
     /// 单次规划最多展开的格子数上限（防御性上界）。可被 `PlanningOptions` 覆盖。
     int max_expansions{200000};
+    /// 车身方块的**实测半宽**（米）：> 0 时按「旋转方壳」校验每条边和每段捷径。
+    ///
+    /// 0 表示关闭（只按格子致死判，等价于圆盘口径）——留这个开关是为了 A/B 对比。
+    /// 为什么不直接调大 `cost_weight` 或膨胀半径：方壳在 45° 时的角点在
+    /// `half × √2`（0.2965 → 0.419 m），拿圆盘顶会在"轴对齐能过、斜着过不去"的窄口
+    /// 上给出矛盾结论（2026-12-02 实测：规划说能走、执行说被挡）。
+    /// 直接带朝向判，才能同时表达"轴对齐能进、斜穿被挡"。
+    double footprint_half_width{0.0};
 };
 
 /// A* 全局规划器：8 邻接、禁止斜穿犄角、视线捷径化。
@@ -50,6 +58,14 @@ class AstarPlanner : public GlobalPlanner {
     /// 当前参数（测试与调参用）。
     const AstarParams& params() const {
         return params_;
+    }
+
+    /// 运行期设置方壳半宽（0 = 关闭方壳校验）。
+    ///
+    /// 由 `NavEngine` 每次规划前从 `Options::footprint_half_width` 灌进来，
+    /// 保证「规划」与「执行」用的是同一把尺子。
+    void set_footprint_half_width(double half_width) {
+        params_.footprint_half_width = half_width > 0.0 ? half_width : 0.0;
     }
 
   private:
