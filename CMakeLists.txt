@@ -15,6 +15,8 @@ add_library(diesel_navigation
   src/nav_engine.cpp
   src/params.cpp
   src/regions.cpp
+  src/gate_align.cpp
+  src/nav_guards.cpp
 )
 add_library(diesel::Navigation ALIAS diesel_navigation)
 
@@ -114,11 +116,42 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME regions_test COMMAND regions_test)
 
+add_executable(gate_align_test test/gate_align_test.cpp)
+target_link_libraries(gate_align_test PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gate_align_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME gate_align_test COMMAND gate_align_test)
+
+add_executable(nav_guards_test test/nav_guards_test.cpp)
+target_link_libraries(nav_guards_test PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nav_guards_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME nav_guards_test COMMAND nav_guards_test)
+
+# ---- 窄区对准的离线压测（真 PGM + 场景表）----
+add_executable(nav_align_fuzz apps/nav_align_fuzz.cpp)
+target_link_libraries(nav_align_fuzz PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nav_align_fuzz PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_executable(nav_region_fuzz apps/nav_region_fuzz.cpp)
+target_link_libraries(nav_region_fuzz PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nav_region_fuzz PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 # ---- ROS 2 适配层（可选）----
 # 核心库**不依赖 ROS**：找不到 ROS 2 时整个目标跳过，纯 CMake 构建照常可用。
 find_package(rclcpp QUIET)
 find_package(geometry_msgs QUIET)
 find_package(nav_msgs QUIET)
+find_package(diagnostic_msgs QUIET)
+# L3 定位健康契约（LocalizationState / DynamicObstacleArray）：
+# .diesel-layer 允许 L4 依赖 L3；找不到时导航退化为"只看 odom 新鲜度"（见 nav_node.cpp 注释）。
+find_package(diesel_localization_ros QUIET)
 if(rclcpp_FOUND AND geometry_msgs_FOUND AND nav_msgs_FOUND)
   add_executable(nav_node ros/nav_node.cpp)
   target_link_libraries(nav_node PRIVATE
@@ -126,11 +159,42 @@ if(rclcpp_FOUND AND geometry_msgs_FOUND AND nav_msgs_FOUND)
     rclcpp::rclcpp
     geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
     nav_msgs::nav_msgs__rosidl_typesupport_cpp)
+  if(diagnostic_msgs_FOUND)
+    target_link_libraries(nav_node PRIVATE
+      diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp)
+    target_compile_definitions(nav_node PRIVATE DIESEL_NAV_WITH_DIAGNOSTICS=1)
+  endif()
+  if(diesel_localization_ros_FOUND)
+    target_link_libraries(nav_node PRIVATE
+      diesel_localization_ros::diesel_localization_ros__rosidl_typesupport_cpp)
+    target_compile_definitions(nav_node PRIVATE DIESEL_NAV_WITH_LOCALIZATION_ROS=1)
+  endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nav_node PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
   install(TARGETS nav_node DESTINATION lib/${PROJECT_NAME})
-  message(STATUS "ROS 2 适配层：开启（nav_node）")
+  message(STATUS "ROS 2 适配层：开启（nav_node；diagnostics=${diagnostic_msgs_FOUND}，localization=${diesel_localization_ros_FOUND}）")
+
+  # 进程内集成验收（集成审计 §5.3/§5.4 的判据）：需要定位健康消息，缺一不建。
+  if(diagnostic_msgs_FOUND AND diesel_localization_ros_FOUND)
+    add_executable(nav_node_acceptance_test ros/nav_node_acceptance_test.cpp)
+    target_link_libraries(nav_node_acceptance_test PRIVATE
+      diesel_navigation
+      rclcpp::rclcpp
+      geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
+      nav_msgs::nav_msgs__rosidl_typesupport_cpp
+      diagnostic_msgs::diagnostic_msgs__rosidl_typesupport_cpp
+      diesel_localization_ros::diesel_localization_ros__rosidl_typesupport_cpp)
+    target_include_directories(nav_node_acceptance_test
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ros)
+    target_compile_definitions(nav_node_acceptance_test PRIVATE
+      DIESEL_NAV_WITH_DIAGNOSTICS=1
+      DIESEL_NAV_WITH_LOCALIZATION_ROS=1)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(nav_node_acceptance_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME nav_node_acceptance_test COMMAND nav_node_acceptance_test)
+  endif()
 else()
   message(STATUS "ROS 2 适配层：跳过（未找到 rclcpp / geometry_msgs / nav_msgs）")
 endif()

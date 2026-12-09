@@ -311,6 +311,10 @@ void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
 void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
     stamp_ns_ = now_ns();
     if (obstacles.empty()) {
+        // 空数组 = "这一帧没有障碍"：必须回到膨胀前快照，否则上一帧的圆会一直留在图上
+        // （障碍没了、影子还在，比不刷更坏；集成审计 §5.4 担心的就是这类"影子数据"）。
+        restore_base();
+        save_base();
         return;
     }
     restore_base();
