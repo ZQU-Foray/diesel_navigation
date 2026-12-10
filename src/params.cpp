@@ -177,6 +177,12 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.gate_max_lateral") {
         return read_number(key, value, &p.engine.gate_max_lateral, parse_double, ctx);
     }
+    if (key == "engine.safety_filter") {
+        return read_number(key, value, &p.engine.safety_filter, parse_bool, ctx);
+    }
+    if (key == "engine.safety_margin") {
+        return read_number(key, value, &p.engine.safety_margin, parse_double, ctx);
+    }
 
     if (key == "astar.cost_weight") {
         return read_number(key, value, &p.astar.cost_weight, parse_double, ctx);

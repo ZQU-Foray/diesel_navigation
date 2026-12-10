@@ -304,6 +304,9 @@ void test_gap_passage_keeps_clearance() {
 
     diesel::nav::Pose2 pose{0.5, 0.5, 0.0};
     int hits = 0;
+    // 方壳压墙帧：车心离墙 3 cm 以内时中心判定看不见，但 593 mm 的车壳已经蹭上了。
+    // 输出安全阀（`engine.safety_filter`）就是为了把这一类压到 0。
+    int hull_hits = 0;
     double min_clear = 1e9;
     for (int step = 0; step < 4000; ++step) {
         diesel::nav::VelocityCommand command{};
@@ -315,6 +318,28 @@ void test_gap_passage_keeps_clearance() {
         const int iy = static_cast<int>(std::floor(pose.y / kRes));
         if (map.cost_at(ix, iy) == diesel::nav::kCostLethal) {
             ++hits;
+        }
+        {
+            // 半宽用实测车体（593 mm / 2），不带余量：只判"真压上"。
+            const double half = 0.2965;
+            const double cy = std::cos(pose.yaw);
+            const double sy = std::sin(pose.yaw);
+            for (int gy = 0; gy < kH; ++gy) {
+                for (int gx = 0; gx < kW; ++gx) {
+                    if (map.cost_at(gx, gy) != diesel::nav::kCostLethal) {
+                        continue;
+                    }
+                    const double wx = 0.025 + kRes * gx;
+                    const double wy = 0.025 + kRes * gy;
+                    const double ddx = wx - pose.x;
+                    const double ddy = wy - pose.y;
+                    const double lx = cy * ddx + sy * ddy;
+                    const double ly = -sy * ddx + cy * ddy;
+                    if (std::fabs(lx) <= half && std::fabs(ly) <= half) {
+                        ++hull_hits;
+                    }
+                }
+            }
         }
         for (int dy = -8; dy <= 8; ++dy) {
             for (int dx = -8; dx <= 8; ++dx) {
@@ -331,6 +356,7 @@ void test_gap_passage_keeps_clearance() {
     }
     check(engine.status() == diesel::nav::NavStatus::kReached, "gap: reaches through the gap");
     check(hits == 0, "gap: never steps onto a lethal cell");
+    check(hull_hits == 0, "gap: the 593 mm hull never clips a wall");
     // 护栏半径是自适应的：正常 0.6×半径（0.15 m），车已经贴得比这更近时会退，
     // 但地板是 0.4×半径（0.10 m）。所以这里断言"不低于 0.4×半径"。
     check(min_clear >= 0.095, "gap: keeps a floor of 0.4 x robot radius");

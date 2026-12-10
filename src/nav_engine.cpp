@@ -412,12 +412,16 @@ double NavEngine::local_clearance(const CostmapView& map, const Vec2& point) con
 }
 
 bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) const {
+    return footprint_blocked(map, pose, active_footprint_margin_);
+}
+
+bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose, double margin) const {
     // 精确判定：把方壳看成一个旋转矩形，扫它 AABB 里的每个格子，做"格心是否在矩形内"。
     //
     // 为什么不用几点采样：墙的**角**可以从采样点之间捅进方壳内部而一个点都不碰
     // （四角 + 四边中点之间有 0.32 m 的空档，最多能捅进 0.16 m）。2026-12-02 反方向
     // 实跑就是这样——引擎说能走、驱动说被挡，车一路挤进死角。
-    const double half = std::max(0.0, options_.footprint_half_width + active_footprint_margin_);
+    const double half = std::max(0.0, options_.footprint_half_width + margin);
     const double c = std::cos(pose.yaw);
     const double s = std::sin(pose.yaw);
     const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
@@ -512,6 +516,107 @@ double NavEngine::arc_free_factor_full(const CostmapView& map, const Pose2& pose
     return 1.0;
 }
 
+double NavEngine::swept_free_fraction(const CostmapView& map, const Pose2& pose, double dt,
+                                      const VelocityCommand& cmd, double margin) const {
+    if (!(options_.footprint_half_width > 0.0) || !(dt > 0.0)) {
+        return 1.0;
+    }
+    const double speed = std::hypot(cmd.vx, cmd.vy);
+    // 旋转也得算：方壳转 1°，角点扫过 0.42 × sin(1°) ≈ 7 mm，在 7 mm 的余量里够蹭上。
+    const double swing = std::fabs(cmd.omega) * dt * options_.footprint_half_width * 1.41421356237;
+    const double travel = std::max(speed * dt, swing);
+    if (!(travel > 0.0)) {
+        return 1.0;
+    }
+    // 1 cm 一步：蹭墙窗口只有 2–3 cm 宽（1 帧），步长再大就会从两次采样之间穿过去——
+    // 这正是 `arc_free_factor`（0.1 s ≈ 15 cm 一步）漏掉的那一类。
+    const int samples = std::max(2, static_cast<int>(std::ceil(travel / 0.01)));
+    const double h = dt / static_cast<double>(samples);
+    Pose2 p = pose;
+    for (int i = 1; i <= samples; ++i) {
+        p.yaw = normalize_angle(p.yaw + cmd.omega * h);
+        const double c = std::cos(p.yaw);
+        const double s = std::sin(p.yaw);
+        p.x += (cmd.vx * c - cmd.vy * s) * h;
+        p.y += (cmd.vx * s + cmd.vy * c) * h;
+        // 余量由调用方给：安全阀按 `safety_margin`（"别蹭"），脱困判断按 0（"别撞"）。
+        if (footprint_blocked(map, p, margin)) {
+            return static_cast<double>(i - 1) / static_cast<double>(samples);
+        }
+    }
+    return 1.0;
+}
+
+void NavEngine::safety_clamp(const CostmapView& map, const Pose2& pose, double dt,
+                             VelocityCommand* cmd) {
+    if (!options_.safety_filter || cmd == nullptr) {
+        return;
+    }
+    if (cmd->vx == 0.0 && cmd->vy == 0.0 && cmd->omega == 0.0) {
+        return;
+    }
+    // 本帧要求的余量：取 `safety_margin`，但**不高于当前位姿已经保持不住的那一档**。
+    // 车被跟踪误差带进 3 cm 里之后，如果还按 3 cm 判，任何动作都算"更近"，车会原地罚站
+    // （2026-12-10 单测 `gap: reaches through the gap` 就是这么挂的）；按它现在能保持的余量
+    // 判，就只剩"别再靠近"这一条，沿墙平动照样放行。
+    double margin = options_.safety_margin;
+    while (margin > 0.0 && footprint_blocked(map, pose, margin)) {
+        margin = std::max(0.0, margin - 0.01);
+    }
+    const double f = swept_free_fraction(map, pose, dt, *cmd, margin);
+    if (f >= 1.0) {
+        return;
+    }
+    // 已经压上了（当前位姿本身就不合法）：这一帧怎么削都还在墙里，削成零只会把车锁死，
+    // 交给后面的脱困/重规划处理。
+    if (footprint_blocked(map, pose, 0.0)) {
+        return;
+    }
+    ++safety_clamps_;
+    if (f > 0.0) {
+        cmd->vx *= f;
+        cmd->vy *= f;
+        cmd->omega *= f;
+        return;
+    }
+    // 一动就压上：原方向已经贴死了。**不要直接置零**——置零会让车在角上罚站到停滞重规划，
+    // 反复冻结（2026-12-10 单测 `gap: reaches through the gap` 就是这么挂的）。
+    // 正确做法是**拆分量**：沿墙那个分量本来就是能走的，只砍会压墙的那个。
+    // 例：车贴着竖墙要「右+下」，`vy` 砍掉后沿墙右行，过了墙角再往下，全程不碰墙。
+    const VelocityCommand candidates[] = {
+        VelocityCommand{cmd->vx, 0.0, cmd->omega},
+        VelocityCommand{0.0, cmd->vy, cmd->omega},
+        VelocityCommand{cmd->vx, cmd->vy, 0.0},
+        VelocityCommand{cmd->vx * 0.5, 0.0, cmd->omega},
+        VelocityCommand{0.0, cmd->vy * 0.5, cmd->omega},
+        VelocityCommand{cmd->vx * 0.5, cmd->vy * 0.5, cmd->omega},
+        VelocityCommand{0.0, 0.0, cmd->omega},
+    };
+    double best_f = 0.0;
+    VelocityCommand best{};
+    for (const VelocityCommand& candidate : candidates) {
+        if (candidate.vx == 0.0 && candidate.vy == 0.0 && candidate.omega == 0.0) {
+            continue;
+        }
+        const double cf = swept_free_fraction(map, pose, dt, candidate, margin);
+        if (cf > best_f) {
+            best_f = cf;
+            best = candidate;
+        }
+        if (best_f >= 1.0) {
+            break;
+        }
+    }
+    if (best_f > 0.0) {
+        best.vx *= best_f;
+        best.vy *= best_f;
+        best.omega *= best_f;
+        *cmd = best;
+        return;
+    }
+    *cmd = VelocityCommand{};
+}
+
 bool NavEngine::segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const {
     const double length = std::hypot(b.x - a.x, b.y - a.y);
     const double step = std::max(0.01, map.resolution() * 0.5);
@@ -560,6 +665,7 @@ void NavEngine::reset() {
     gate_timeouts_ = 0;
     gate_abandoned_ = false;
     active_footprint_margin_ = options_.footprint_margin;
+    safety_clamps_ = 0;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -799,11 +905,13 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。
     //      接管期间跳过偏离/停滞判定——对准时本来就不推进离目标，否则会被判「卡住」。
     if (gate_control(map, pose, dt, out)) {
+        safety_clamp(safe_, pose, dt, out);
         return NavError::kNone;
     }
 
     // 1.5) 进窄区前先摆正车头（差速车专用；接管了就直接返回）。
     if (align_before_narrow(pose, out)) {
+        safety_clamp(safe_, pose, dt, out);
         return NavError::kNone;
     }
 
@@ -916,6 +1024,8 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                 } else {
                     *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
                 }
+                // 脱困这一步也得过安全阀：它是"沿当前位姿挑方向"，没有弧预演。
+                safety_clamp(safe_, pose, dt, out);
                 last_error_ = NavError::kNone;
                 return NavError::kNone;
             }
@@ -928,6 +1038,8 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     }
 
     last_error_ = NavError::kNone;
+    // 最后一道：本周期真会压上墙就削掉。轨迹预演（0.6 s）管"别撞"，这里管"别蹭"。
+    safety_clamp(safe_, pose, dt, &chosen);
     *out = chosen;
     return NavError::kNone;
 }

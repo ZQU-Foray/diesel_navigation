@@ -110,6 +110,24 @@ class NavEngine {
         double gate_timeout_s{8.0};
         /// 允许接管的初始横向偏离（米）。偏离更大说明还没走到洞口正面，先让普通控制拉回来。
         double gate_max_lateral{0.60};
+        /// 输出端硬安全阀（2026-12-10）：指令出手前，按**本周期 dt** 再扫一遍方壳（1 cm 一步），
+        /// 这一周期真会压上墙就把速度按「能安全走的比例」削掉。
+        ///
+        /// 为什么 `arc_free_factor` 不够：它按 `collision_step_s`（0.1 s）采样，1.5 m/s 下两点
+        /// 相隔 15 cm，而实际蹭墙窗口只有 1 帧（20 ms、2–3 cm）——凸角的净空在两次采样**之间**
+        /// 凹下去，采样点全落在自由侧，于是"预演说没事、执行照样蹭"。
+        /// 2026-12-10 实测：1000 组里 149 个任务各蹭 1 帧，全是这种情况。
+        /// 关掉 = 旧行为，用于 A/B。
+        bool safety_filter{true};
+        /// 安全阀要求的方壳余量（米）。**这是"擦"与"撞"的分界**：
+        ///
+        /// 0（只判"格心进方壳"）挡不住压测口径的蹭墙——压测按"方壳周长落进致死格"判 hit，
+        /// 而致死格有 5 cm 宽，格心还在方壳外 2 cm 时周长已经进格了。
+        /// 2026-12-10 实测（1000 组前 318 组）：余量 0 时压墙帧 53 → 61，等于没修。
+        /// 取 3 cm = 半个致死格（2.5 cm）+ 1 cm 采样余量，与规划余量同源。
+        /// 车实际已经贴得比这更近时，安全阀按**当前能保持的那一档**退让（见 `safety_clamp`），
+        /// 否则一进缝里就永远判死、原地罚站。
+        double safety_margin{0.03};
         /// 到点判定的朝向容差（弧度），只在 `NavGoal::require_heading` 为真时用。
         double heading_tolerance{0.05};
         /// 护栏膨胀的上限（× 车体半径）：正常情况按它留余量。
@@ -188,6 +206,10 @@ class NavEngine {
     int gate_timeout_count() const {
         return gate_timeouts_;
     }
+    /// 本任务里输出安全阀削过几帧指令（诊断用：0 说明预演已经够细，不需要它兜底）。
+    int safety_clamp_count() const {
+        return safety_clamps_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -254,6 +276,10 @@ class NavEngine {
     /// 半宽取 `options_.robot_radius`（0.32 ≥ 实测半宽 0.2965，含 2 cm 余量）。
     bool footprint_blocked(const CostmapView& map, const Pose2& pose) const;
 
+    /// 同上，但方壳余量由调用方指定（不让它读 `active_footprint_margin_`）。
+    /// @param margin 额外余量（米）。**0 = 只判"真压上"**，用于输出安全阀。
+    bool footprint_blocked(const CostmapView& map, const Pose2& pose, double margin) const;
+
     /// 按 (vx, omega) 从 pose 推演，返回**这一帧能安全走多远**（占 `collision_horizon_s` 的比例）。
     ///
     /// 1.0 = 整段弧都安全；0.0 = 一动就压墙（此时该停下让恢复行为接管）。
@@ -269,6 +295,17 @@ class NavEngine {
     /// 普通跟线仍用前向版：开环预测横向分量会在弯道把「本来能拐过去的角」误判成撞墙。
     double arc_free_factor_full(const CostmapView& map, const Pose2& pose,
                                 const VelocityCommand& cmd) const;
+
+    /// 本周期（`dt`）内按 1 cm 空间步长扫掠方壳，返回**能安全走完的比例**（0~1）。
+    ///
+    /// 与 `arc_free_factor` 的分工：那个是"远处要不要提前减速"，采样粗、看 0.6 s；
+    /// 这个是"这一帧到底会不会压上"，采样细、只看 `dt`。前者防撞墙，后者防蹭角。
+    /// @param margin 方壳余量（米）。0 = 只判"真压上"；`safety_margin` = 按"擦"的口径判。
+    double swept_free_fraction(const CostmapView& map, const Pose2& pose, double dt,
+                               const VelocityCommand& cmd, double margin) const;
+
+    /// 输出端安全阀：把 `cmd` 削到本周期不会压上墙。`step()` 的**每一个出口**都要过它。
+    void safety_clamp(const CostmapView& map, const Pose2& pose, double dt, VelocityCommand* cmd);
 
     /// 车到路径的最短距离（用于偏离判定）。
     double distance_to_path(const Pose2& pose) const;
@@ -318,6 +355,8 @@ class NavEngine {
     /// 当前生效的方壳余量：先试 `footprint_margin_strict`，规划失败再退回 `footprint_margin`。
     /// 预演与执行都用它，保证与规划同一把尺子。
     double active_footprint_margin_{0.0};
+    /// 诊断计数：输出安全阀削过几帧（含削到零速）。
+    int safety_clamps_{0};
 };
 
 } // namespace nav
