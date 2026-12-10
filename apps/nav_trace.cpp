@@ -272,8 +272,8 @@ int main(int argc, char** argv) {
             std::printf("FAILED err=%d at frame %d\n", static_cast<int>(err), frame);
             break;
         }
-        pose.x += command.vx * kDt;
-        pose.y += command.vy * kDt;
+        pose.x += (command.vx * std::cos(pose.yaw) - command.vy * std::sin(pose.yaw)) * kDt;
+        pose.y += (command.vx * std::sin(pose.yaw) + command.vy * std::cos(pose.yaw)) * kDt;
         pose.yaw += command.omega * kDt;
         if (engine.status() == diesel::nav::NavStatus::kReached) {
             std::printf("REACHED at frame %d (%.2f s)\n", frame, frame * kDt);

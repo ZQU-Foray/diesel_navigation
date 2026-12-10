@@ -26,7 +26,8 @@
 | `src/costmap.cpp` | 静态 / 禁行 / 膨胀 / 动态 四层代价图 | `costmap_test` |
 | `src/astar_planner.cpp` | A\*（8 邻接、禁斜穿犄角、视线捷径化、偏好代价） | `astar_planner_test` |
 | `src/pursuit_controller.cpp` | 纯追踪（全向、曲率与到点降速、幅值与变化率限幅） | `pursuit_controller_test` |
-| `src/nav_engine.cpp` | **主循环**：规划 → 跟踪 → 判到达 → 偏离/停滞重规划；安全层与护栏层两级膨胀、起终点兜底、安全自检 | `nav_engine_test` |
+| `src/nav_engine.cpp` | **主循环**：规划 → 跟踪 → 判到达 → 偏离/停滞重规划；安全层与护栏层两级膨胀、起终点兜底、安全自检；**窄区接管**（2026-12-10：路径横穿隧道时交给 `GateAlignController` 对准 + 直进） | `nav_engine_test` |
+| `include/diesel/nav/gate_align.hpp` + `src/gate_align.cpp` | **两段式进窄区对准**：先在对准线上摆正，再沿轴直进；反向穿洞取离车头最近的 0/π（方壳对称，不原地转 180°） | `gate_align_test` |
 | `include/diesel/nav/params.hpp` + `src/params.cpp` | **参数出代码**：扁平 YAML 两级覆盖（`shared` → `<robot>`），未知键与越界值直接报错 | `params_test` |
 | `include/diesel/nav/regions.hpp` + `src/regions.cpp` | **区域表**：把「图上画成墙、但人能过」的隧道补回代价图（`tunnel` 可覆盖墙，`preferred` 不行） | `regions_test` |
 | `apps/nav_demo.cpp` | 4 m × 3 m 人造带墙图上跑通「规划→跟踪→到达」；也可读真实 PGM | — |
@@ -38,6 +39,7 @@
 
 **未实现（后续）**：
 
+- **准入闸（出口占用判据）**——窄区接管现在只做几何对准与直进，进洞前不判出口是否被动态障碍占住（等 L3 真数据）；
 - **独立恢复状态机（M5 完整形态）**——重规划与「先退再跟」已内建在 `NavEngine` 里，但没有独立的恢复行为层；
 - **端到端任务（M6）**：补给区 → 中央控制区的完整路线与可视化；
 - **ROS 上游接线**：TF / `diesel_localization` 的位姿（现在节点直接吃 `odom`）、`diesel_vision` 的动态障碍、`diesel_robots` 的装配根；

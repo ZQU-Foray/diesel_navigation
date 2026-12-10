@@ -29,11 +29,12 @@ double Clamp(double value, double limit) {
 VelocityCommand GateAlignController::Update(const Pose2& pose, double clearance) {
     const GateAlignParams& p = params_;
 
+    const double yaw_error = WrapAngle(p.axis_yaw - pose.yaw);
     double target_x = p.line_x;
     if (phase_ == GateAlignPhase::kAlign) {
         const bool near_line = std::fabs(p.line_x - pose.x) <= p.align_x_tol;
         const bool on_axis = std::fabs(p.axis_y - pose.y) <= p.align_y_tol;
-        const bool straight = std::fabs(WrapAngle(-pose.yaw)) <= p.align_yaw_tol;
+        const bool straight = std::fabs(yaw_error) <= p.align_yaw_tol;
         if (near_line && on_axis && straight) {
             phase_ = GateAlignPhase::kEnter;
             target_x = p.goal_x;
@@ -50,7 +51,7 @@ VelocityCommand GateAlignController::Update(const Pose2& pose, double clearance)
     VelocityCommand cmd;
     cmd.vx = Clamp(kx * (target_x - pose.x), p.max_linear);
     cmd.vy = Clamp(ky * (p.axis_y - pose.y), p.max_linear);
-    cmd.omega = Clamp(kt * WrapAngle(-pose.yaw), p.max_angular);
+    cmd.omega = Clamp(kt * yaw_error, p.max_angular);
 
     // 贴墙降速：净空越小，指令整体按比例压下来。ramp_ref <= 0 时关闭。
     if (p.ramp_ref > 0.0) {

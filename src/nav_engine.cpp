@@ -39,7 +39,174 @@ double normalize_angle(double a) {
     return a;
 }
 
+/// 世界系速度 → 车体系。`cmd_vel` 的线速度是车体系量，控制器与预演都按车体系走。
+VelocityCommand to_body(const Pose2& pose, const VelocityCommand& world) {
+    const double c = std::cos(pose.yaw);
+    const double s = std::sin(pose.yaw);
+    return VelocityCommand{c * world.vx + s * world.vy, -s * world.vx + c * world.vy, world.omega};
+}
+
 } // namespace
+
+bool NavEngine::find_gate(const Pose2& pose, double* entry_x, double* exit_x, double* axis_y,
+                          double* dir) const {
+    if (path_.size() < 2) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < path_.size(); ++i) {
+        const Pose2& a = path_[i];
+        const Pose2& b = path_[i + 1];
+        const double direction = (b.x >= a.x) ? 1.0 : -1.0;
+        for (const RectRegion& region : preferred_regions_) {
+            if (!region.force_open) {
+                continue;
+            }
+            const double x_lo = std::min(region.x0, region.x1);
+            const double x_hi = std::max(region.x0, region.x1);
+            const double y_lo = std::min(region.y0, region.y1);
+            const double y_hi = std::max(region.y0, region.y1);
+            // 只处理沿 x 的通道：判据是「段横穿 x 区间、且在两侧竖边处 y 都在通道内」。
+            // 不拿矩形长短边推断——2027 隧道是 1.0 m 长 × 0.74 m 宽，长边就是通行方向，
+            // 但测试图上开口更宽时长短边会反过来。
+            const bool a_in = a.x >= x_lo && a.x <= x_hi && a.y >= y_lo && a.y <= y_hi;
+            const bool b_in = b.x >= x_lo && b.x <= x_hi && b.y >= y_lo && b.y <= y_hi;
+            const bool straddles = (a.x < x_lo && b.x > x_hi) || (a.x > x_hi && b.x < x_lo);
+            if (!a_in && !b_in && !straddles) {
+                continue;
+            }
+            // 段在两条竖边处的 y 必须落在通道里（否则只是从旁边擦过）。
+            const double dx = b.x - a.x;
+            if (std::fabs(dx) < 1e-9) {
+                continue;
+            }
+            const double t_lo = (x_lo - a.x) / dx;
+            const double t_hi = (x_hi - a.x) / dx;
+            const bool cross_lo = t_lo >= -1e-6 && t_lo <= 1.0 + 1e-6 &&
+                                  a.y + (b.y - a.y) * t_lo >= y_lo - 0.05 &&
+                                  a.y + (b.y - a.y) * t_lo <= y_hi + 0.05;
+            const bool cross_hi = t_hi >= -1e-6 && t_hi <= 1.0 + 1e-6 &&
+                                  a.y + (b.y - a.y) * t_hi >= y_lo - 0.05 &&
+                                  a.y + (b.y - a.y) * t_hi <= y_hi + 0.05;
+            if (!cross_lo && !cross_hi && !a_in && !b_in) {
+                continue;
+            }
+            const double entry = direction > 0.0 ? x_lo : x_hi;
+            const double exit = direction > 0.0 ? x_hi : x_lo;
+            // 已经走过这个口（入口在车身后）就不算「前方」。
+            if ((entry - pose.x) * direction < -0.10) {
+                continue;
+            }
+            *entry_x = entry;
+            *exit_x = exit;
+            *axis_y = 0.5 * (y_lo + y_hi);
+            *dir = direction;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double dt,
+                             VelocityCommand* out) {
+    (void)map; // 净空与预演都读 safe_（区域表已放开的那张图）。
+    if (!options_.gate_align) {
+        gate_active_ = false;
+        return false;
+    }
+    const Vec2 here{pose.x, pose.y};
+
+    if (gate_active_) {
+        gate_timer_s_ += dt;
+        const double along = (pose.x - gate_entry_x_) * gate_dir_;
+        const double span = (gate_exit_x_ - gate_entry_x_) * gate_dir_;
+        // 交回普通控制的条件：车已经过出口 `gate_exit_dist` 米（不是刚过线 5 cm）。
+        // 2026-12-10 实测：刚过线就交回，车会在出口侧墙角把方壳蹭上去（8 个任务卡 8 s）——
+        // 出口外 0.6 m 才是真正能转弯的地方。留 5 cm 余量，避免在目标点上「永远差一点」。
+        if (along > span + options_.gate_exit_dist - 0.05 ||
+            gate_timer_s_ > options_.gate_timeout_s) {
+            // 整车过线（或超时）：交回普通控制，并把停滞基准重设到当前位置。
+            gate_active_ = false;
+            controller_.reset(); // 接管期间控制器没跑，进度与限幅都要重新起步
+            best_goal_distance_ = distance(here, Vec2{goal_.pose.x, goal_.pose.y});
+            stall_timer_s_ = 0.0;
+            has_baseline_ = true;
+            return false;
+        }
+        // GateAlign 输出世界系；转车体系后再做方壳预演。
+        VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
+        const double factor = arc_free_factor(safe_, pose, cmd);
+        last_arc_factor_ = factor;
+        if (factor <= 0.0) {
+            *out = VelocityCommand{};
+            last_error_ = NavError::kNone;
+            return true;
+        }
+        cmd.vx *= factor;
+        cmd.vy *= factor;
+        *out = cmd;
+        last_error_ = NavError::kNone;
+        return true;
+    }
+
+    // 已经在洞里：交给普通控制，别在洞里转身。
+    for (const RectRegion& region : preferred_regions_) {
+        if (region.force_open && region.contains(here)) {
+            return false;
+        }
+    }
+
+    double entry_x = 0.0;
+    double exit_x = 0.0;
+    double axis_y = 0.0;
+    double dir = 0.0;
+    if (!find_gate(pose, &entry_x, &exit_x, &axis_y, &dir)) {
+        return false;
+    }
+    // 必须还在洞口外侧、且至少留 10 cm 给对准段；已经压到线上就交给普通控制。
+    if ((entry_x - pose.x) * dir < 0.10) {
+        return false;
+    }
+    const double line_x = entry_x - dir * options_.gate_approach_dist;
+    if (std::fabs(line_x - pose.x) > options_.gate_trigger_dist) {
+        return false;
+    }
+    if (std::fabs(pose.y - axis_y) > options_.gate_max_lateral) {
+        return false;
+    }
+
+    gate_params_ = GateAlignParams{};
+    gate_params_.line_x = line_x;
+    gate_params_.axis_y = axis_y;
+    gate_params_.goal_x = exit_x + dir * options_.gate_exit_dist;
+    // 车壳是正方形：朝 0 和朝 π 的占用完全一样，不需要为了「反向」原地转 180°。
+    // 取离当前航向更近的那个，少一次窄道里的原地转身（2026-12-10：反向任务在洞口
+    // 转 180° 时方壳角扫到墙，一个任务磨了 8 s）。
+    const double yaw_to_zero = std::fabs(normalize_angle(pose.yaw));
+    gate_params_.axis_yaw =
+        (yaw_to_zero <= 0.5 * 3.14159265358979323846) ? 0.0 : 3.14159265358979323846;
+    gate_.set_params(gate_params_);
+    gate_.Reset();
+    gate_active_ = true;
+    gate_timer_s_ = 0.0;
+    gate_entry_x_ = entry_x;
+    gate_exit_x_ = exit_x;
+    gate_axis_y_ = axis_y;
+    gate_dir_ = dir;
+
+    VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
+    const double factor = arc_free_factor(safe_, pose, cmd);
+    last_arc_factor_ = factor;
+    if (factor <= 0.0) {
+        *out = VelocityCommand{};
+        last_error_ = NavError::kNone;
+        return true;
+    }
+    cmd.vx *= factor;
+    cmd.vy *= factor;
+    *out = cmd;
+    last_error_ = NavError::kNone;
+    return true;
+}
 
 bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
     // 只对差速底盘做：全向车不需要这个动作。
@@ -274,7 +441,9 @@ double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
     const int steps = std::max(1, static_cast<int>(std::ceil(horizon / step)));
     Pose2 p = pose;
     for (int i = 1; i <= steps; ++i) {
-        // 差速车：先转再走（和仿真/实车的一阶近似一致）。
+        // 只按前向推演：这是开环预测，横向分量在弯道上会把「本来会拐过去的角」误判成撞墙。
+        // 2026-12-10 实测：把 vy 也算进来后，300 组到达率 77% → 68.7%、撞墙帧 898 → 8——
+        // 车提前停死，不是变安全。等预演能沿路径走之后再考虑横向分量。
         p.yaw = normalize_angle(p.yaw + cmd.omega * step);
         p.x += cmd.vx * std::cos(p.yaw) * step;
         p.y += cmd.vx * std::sin(p.yaw) * step;
@@ -330,6 +499,10 @@ void NavEngine::reset() {
     best_goal_distance_ = 0.0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;
+    gate_active_ = false;
+    gate_timer_s_ = 0.0;
+    gate_.Reset();
+    gate_params_ = GateAlignParams{};
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -340,6 +513,10 @@ void NavEngine::set_external_path(const Path& path) {
     }
     path_ = path;
     external_mode_ = true;
+    // 外部路径换了，旧隧道的接管状态也跟着作废。
+    gate_active_ = false;
+    gate_timer_s_ = 0.0;
+    gate_.Reset();
     goal_.pose = path.back();
     goal_.require_heading = false;
     goal_.xy_tolerance = 0.20;
@@ -356,6 +533,9 @@ void NavEngine::set_external_path(const Path& path) {
 NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const Pose2& pose) {
     goal_ = goal;
     external_mode_ = false; // 走回自己规划的模式
+    gate_active_ = false;   // 换目标时旧隧道的接管必须作废
+    gate_timer_s_ = 0.0;
+    gate_.Reset();
     replans_ = 0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;
@@ -529,6 +709,19 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         return NavError::kNone;
     }
 
+    // 1.2) 预演/净空要读 safe_：外部路径模式下 set_goal/replan 没跑过，这里补一次。
+    //      保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
+    if (safe_.width() != map.width() || safe_.height() != map.height()) {
+        const bool use_footprint = options_.footprint_half_width > 0.0;
+        build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
+    }
+
+    // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。
+    //      接管期间跳过偏离/停滞判定——对准时本来就不推进离目标，否则会被判「卡住」。
+    if (gate_control(map, pose, dt, out)) {
+        return NavError::kNone;
+    }
+
     // 1.5) 进窄区前先摆正车头（差速车专用；接管了就直接返回）。
     if (align_before_narrow(pose, out)) {
         return NavError::kNone;
@@ -567,13 +760,6 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // 上下限都可由参数给：下限压得太低会把车放进"实车会蹭墙"的缝里
     // （2026-11-10 实测：半径按 0.25 假设时最小净空 0.11 m；按实测车体 593 mm 重算后，
     //  0.6 × 0.32 = 0.192 m 才够），所以这个值是要拿来权衡的，不该写死。
-    // 外部路径模式下 set_goal/replan 没跑过，safe_ 还是空的；这里补一次，
-    // 保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
-    if (safe_.width() != map.width() || safe_.height() != map.height()) {
-        const bool use_footprint = options_.footprint_half_width > 0.0;
-        build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
-    }
-
     const double here_clear = local_clearance(safe_, Vec2{pose.x, pose.y});
     const double guard_radius =
         std::min(options_.robot_radius * options_.guard_ratio_max,

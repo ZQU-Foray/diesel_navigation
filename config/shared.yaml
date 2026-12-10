@@ -40,6 +40,22 @@ engine.guard_ratio_max: 0.6
 # 要重新放开贴墙能力，把它调小（比如 0.4），但要知道那对应 0.128 m，小于半宽。
 engine.guard_floor_ratio: 0.6
 
+# ---- 窄区接管（2026-12-10）----
+# 路径要穿隧道时，在洞口前把控制权交给 GateAlign：先在对准线上摆正，再沿轴直进。
+# 关掉 = 旧行为（普通 A* + 纯追踪）；2027 哨兵在 rmul_2027.yaml 里打开。
+engine.gate_align: false
+# 离对准线多近开始接管（米）。
+engine.gate_trigger_dist: 0.80
+# 对准线放在洞口前多远（米）。0.65 m：1 m/s 刹停约 0.2 m，再留摆正余量。
+engine.gate_approach_dist: 0.65
+# 出洞目标放在出口后多远（米）：要整车过线，也要给出口后的转弯留出空间。
+# 0.6 m 时实测：刚过出口就交回普通控制，车在出口侧墙角把方壳蹭上去（4 个任务卡 8 s）。
+engine.gate_exit_dist: 1.00
+# 接管最长持续（秒）：超时交回普通控制，避免在洞口卡死后无法重规划。
+engine.gate_timeout_s: 8.0
+# 允许接管的初始横向偏离（米）；更大说明还没走到洞口正面。
+engine.gate_max_lateral: 0.60
+
 # ---- 全局规划（A*）----
 # 膨胀代价折算成行走代价的权重：代价 252 的格子视为 1+weight 倍。
 astar.cost_weight: 3.0

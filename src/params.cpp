@@ -156,6 +156,24 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.inflation_span") {
         return read_number(key, value, &p.engine.inflation_span, parse_double, ctx);
     }
+    if (key == "engine.gate_align") {
+        return read_number(key, value, &p.engine.gate_align, parse_bool, ctx);
+    }
+    if (key == "engine.gate_trigger_dist") {
+        return read_number(key, value, &p.engine.gate_trigger_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_approach_dist") {
+        return read_number(key, value, &p.engine.gate_approach_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_exit_dist") {
+        return read_number(key, value, &p.engine.gate_exit_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_timeout_s") {
+        return read_number(key, value, &p.engine.gate_timeout_s, parse_double, ctx);
+    }
+    if (key == "engine.gate_max_lateral") {
+        return read_number(key, value, &p.engine.gate_max_lateral, parse_double, ctx);
+    }
 
     if (key == "astar.cost_weight") {
         return read_number(key, value, &p.astar.cost_weight, parse_double, ctx);
@@ -324,6 +342,21 @@ bool validate_params(const NavParams& params, std::string* error) {
     }
     if (!(params.engine.inflation_span >= 1.0)) {
         return bad("engine.inflation_span 必须 ≥ 1（外半径不能小于内切半径）");
+    }
+    if (!(params.engine.gate_trigger_dist > 0.0)) {
+        return bad("engine.gate_trigger_dist 必须为正");
+    }
+    if (!(params.engine.gate_approach_dist > 0.0)) {
+        return bad("engine.gate_approach_dist 必须为正（对准线放在洞口前多远）");
+    }
+    if (params.engine.gate_exit_dist < 0.0) {
+        return bad("engine.gate_exit_dist 不能为负");
+    }
+    if (!(params.engine.gate_timeout_s > 0.0)) {
+        return bad("engine.gate_timeout_s 必须为正");
+    }
+    if (!(params.engine.gate_max_lateral > 0.0)) {
+        return bad("engine.gate_max_lateral 必须为正");
     }
 
     if (!(params.astar.cost_weight > 0.0)) {

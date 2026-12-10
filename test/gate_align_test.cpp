@@ -127,6 +127,34 @@ void test_angle_wrap() {
     check(cmd.omega > 0.0, "2π 附近的航向应按最短路径修正");
 }
 
+// 反向穿洞（-x）：axis_yaw = π，车头朝 -x 时前进量在车体系里是正的。
+void test_reverse_direction() {
+    diesel::nav::GateAlignParams params = make_params();
+    params.line_x = 3.65;
+    params.goal_x = 2.40;
+    params.axis_yaw = kPi;
+    params.ramp_ref = 0.0;
+    diesel::nav::GateAlignController controller(params);
+
+    const diesel::nav::VelocityCommand cmd =
+        controller.Update(diesel::nav::Pose2{3.65, 7.45, kPi}, 1.0);
+    check(controller.phase() == diesel::nav::GateAlignPhase::kEnter, "反向对准后应切进洞段");
+    check(cmd.vx < 0.0, "输出是世界系：朝 -x 走 = vx < 0（进引擎后转车体系）");
+    check(near(cmd.vy, 0.0, 1e-12), "轴线上不该有横向指令");
+    check(near(cmd.omega, 0.0, 1e-12), "已朝 -x 不该有角速度");
+}
+
+// 反向穿洞时航向没正，同样不许放行。
+void test_reverse_no_switch_when_yaw_off() {
+    diesel::nav::GateAlignParams params = make_params();
+    params.line_x = 3.65;
+    params.goal_x = 2.40;
+    params.axis_yaw = kPi;
+    diesel::nav::GateAlignController controller(params);
+    controller.Update(diesel::nav::Pose2{3.65, 7.45, kPi + 0.2}, 1.0);
+    check(controller.phase() == diesel::nav::GateAlignPhase::kAlign, "反向航向偏 11° 不该放行");
+}
+
 } // namespace
 
 int main() {
@@ -137,6 +165,8 @@ int main() {
     test_limits();
     test_ramp();
     test_angle_wrap();
+    test_reverse_direction();
+    test_reverse_no_switch_when_yaw_off();
 
     if (g_failures == 0) {
         std::printf("gate_align_test: all passed\n");

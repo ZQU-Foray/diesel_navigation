@@ -126,6 +126,62 @@ void test_tunnel_region_is_not_dead() {
     check(r.final_distance <= 0.15, "engine: 穿隧道后终点误差在容差内");
 }
 
+/// 窄区接管：同一条隧道，打开 gate_align 后必须真的接管，并整车穿过去。
+void test_gate_align_takes_over_tunnel() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.50, 2.55, 0.0};
+    goal.xy_tolerance = 0.20;
+    // 起点故意横向偏 0.15 m：接管后要先拉到轴线上。
+    diesel::nav::Pose2 pose{0.50, 2.70, 0.0};
+    check(engine.set_goal(map, goal, pose) == diesel::nav::NavError::kNone, "gate: set_goal ok");
+
+    bool took_over = false;
+    bool arrived = false;
+    int steps = 0;
+    for (int i = 0; i < 4000; ++i) {
+        steps = i;
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        if (engine.gate_active()) {
+            took_over = true;
+        }
+        if (engine.status() == diesel::nav::NavStatus::kFailed) {
+            break;
+        }
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+        if (engine.status() == diesel::nav::NavStatus::kReached) {
+            arrived = true;
+            break;
+        }
+    }
+    check(took_over, "gate: 接近隧道时应接管");
+    check(arrived, "gate: 接管后仍应到达");
+    if (!arrived) {
+        std::printf("DEBUG gate: pos=(%.3f,%.3f,%.3f) status=%d err=%d steps=%d\n", pose.x, pose.y,
+                    pose.yaw, static_cast<int>(engine.status()),
+                    static_cast<int>(engine.last_error()), steps);
+    }
+}
+
 void test_reaches_goal() {
     const diesel::nav::Costmap map = make_open_map();
     diesel::nav::NavEngine engine;
@@ -460,6 +516,7 @@ int main() {
     test_nonzero_origin_alignment();
     test_arc_collision_stops_before_wall();
     test_tunnel_region_is_not_dead();
+    test_gate_align_takes_over_tunnel();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

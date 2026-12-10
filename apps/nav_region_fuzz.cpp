@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
     double worst_clear = 1e9;
     int need_tunnel = 0;
     int passed_tunnel = 0;
+    int gate_tasks = 0;
     int failed = 0;
 
     for (int task = 0; task < count; ++task) {
@@ -312,6 +313,7 @@ int main(int argc, char** argv) {
         double distance = 0.0;
         bool entered_any = false;
         bool exited_far = false;
+        bool gate_seen = false;
         int step = 0;
         // 第一次压墙的位置与状态（事后按它分类原因）
         double hit_x = 0.0;
@@ -324,6 +326,9 @@ int main(int argc, char** argv) {
         for (; step < kMaxSteps; ++step) {
             diesel::nav::VelocityCommand cmd{};
             const diesel::nav::NavError err = engine.step(map, pose, kDt, &cmd);
+            if (engine.gate_active()) {
+                gate_seen = true;
+            }
             if (err != diesel::nav::NavError::kNone &&
                 engine.status() == diesel::nav::NavStatus::kFailed) {
                 break;
@@ -369,8 +374,11 @@ int main(int argc, char** argv) {
                 }
             }
             distance += std::hypot(cmd.vx, cmd.vy) * kDt;
-            pose.x += cmd.vx * kDt;
-            pose.y += cmd.vy * kDt;
+            // cmd_vel 是车体系：先转再积分（2026-12-10；窄区接管会改 yaw，世界系积分会错）
+            const double cy = std::cos(pose.yaw);
+            const double sy = std::sin(pose.yaw);
+            pose.x += (cmd.vx * cy - cmd.vy * sy) * kDt;
+            pose.y += (cmd.vx * sy + cmd.vy * cy) * kDt;
             pose.yaw += cmd.omega * kDt;
             if (my_hit >= 0 && trace_csv != nullptr) {
                 trace.push_back(std::array<double, 4>{pose.x, pose.y, pose.yaw, c});
@@ -391,6 +399,9 @@ int main(int argc, char** argv) {
         }
         if (exited_far) {
             ++passed_tunnel;
+        }
+        if (gate_seen) {
+            ++gate_tasks;
         }
         if (min_c < 1e9) {
             worst_clear = std::min(worst_clear, min_c);
@@ -447,5 +458,6 @@ int main(int argc, char** argv) {
     std::printf("  有蹭墙的任务    %d，蹭墙帧 %lld\n", tasks_graze, graze_frames);
     std::printf("  最差方壳净空    %.3f m\n", worst_clear < 1e9 ? worst_clear : 0.0);
     std::printf("  需要过洞的任务  %d，真穿过去了 %d\n", need_tunnel, passed_tunnel);
+    std::printf("  窄区接管的任务  %d\n", gate_tasks);
     return 0;
 }

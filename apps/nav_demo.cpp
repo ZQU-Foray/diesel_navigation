@@ -211,8 +211,8 @@ int main(int argc, char** argv) {
         }
         const double vx = command.vx;
         const double vy = command.vy;
-        pose.x += vx * kDt;
-        pose.y += vy * kDt;
+        pose.x += (vx * std::cos(pose.yaw) - vy * std::sin(pose.yaw)) * kDt;
+        pose.y += (vx * std::sin(pose.yaw) + vy * std::cos(pose.yaw)) * kDt;
         pose.yaw += command.omega * kDt;
         travelled += std::hypot(vx, vy) * kDt;
 

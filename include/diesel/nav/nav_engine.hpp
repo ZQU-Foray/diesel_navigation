@@ -18,6 +18,7 @@
 #include "diesel/nav/astar_planner.hpp"
 #include "diesel/nav/costmap.hpp"
 #include "diesel/nav/costmap_view.hpp"
+#include "diesel/nav/gate_align.hpp"
 #include "diesel/nav/pursuit_controller.hpp"
 #include "diesel/nav/regions.hpp"
 #include "diesel/nav/types.hpp"
@@ -83,6 +84,24 @@ class NavEngine {
         double collision_horizon_s{0.6};
         /// 碰撞预演的时间步长（秒）：0.1 s 足够，再小只是多算。
         double collision_step_s{0.1};
+        /// 窄区接管（2026-12-10）：路径要穿隧道时，在洞口前接过来做两段式对准，再直进。
+        ///
+        /// 为什么需要：0.74 m 的洞、0.593 m 的车，车在洞里转不了身（对角 0.839 m）。
+        /// 普通 A\* + 纯追踪会斜着切进洞口——规划能过、执行过不去，实测 72 个失败任务
+        /// 全是 `err=5`（recovery_exhausted），且都在「必须穿柱子」的那一类。
+        /// 关掉 = 旧行为（普通 A\* + 纯追踪），用于 A/B。
+        bool gate_align{false};
+        /// 离对准线多远内开始接管（米）。太远会抢掉正常跟线，太近来不及摆正。
+        double gate_trigger_dist{0.80};
+        /// 对准线放在洞口前多远（米）。留 0.65 m：从 1 m/s 刹停约 0.2 m，再加摆正余量。
+        double gate_approach_dist{0.65};
+        /// 出洞目标放在出口后多远（米）：要整车过线，也要给出口后的转弯留空间。
+        /// 0.6 m 时实测：刚过出口就交回，车会在出口侧墙角蹭上方壳（4 个任务卡 8 s）。
+        double gate_exit_dist{1.00};
+        /// 接管最长持续（秒）。超时交回普通控制，避免在洞口卡死后无法重规划。
+        double gate_timeout_s{8.0};
+        /// 允许接管的初始横向偏离（米）。偏离更大说明还没走到洞口正面，先让普通控制拉回来。
+        double gate_max_lateral{0.60};
         /// 到点判定的朝向容差（弧度），只在 `NavGoal::require_heading` 为真时用。
         double heading_tolerance{0.05};
         /// 护栏膨胀的上限（× 车体半径）：正常情况按它留余量。
@@ -145,6 +164,10 @@ class NavEngine {
     double last_arc_factor() const {
         return last_arc_factor_;
     }
+    /// 本周期是否由窄区接管（诊断 / 压测用）。
+    bool gate_active() const {
+        return gate_active_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -166,6 +189,22 @@ class NavEngine {
     /// 2.5 m 内、航向差 > 15° 时只转不走，θ ≤ 5° 再正常跟。只对差速底盘生效。
     /// @return true 表示本周期已被它接管
     bool align_before_narrow(const Pose2& pose, VelocityCommand* out);
+
+    /// 窄区接管：路径要穿 `force_open` 区域时，在洞口前对准并直进。
+    ///
+    /// 触发条件（全部满足）：接管开关打开、车还没进洞、路径确实横穿该洞、
+    /// 车在对准线附近（`gate_trigger_dist`）、横向偏离不超过 `gate_max_lateral`。
+    /// 接管期间跳过偏离/停滞判定；整车过出口后交回普通控制。
+    /// @return true 表示本周期由它接管（`out` 已写好）
+    bool gate_control(const CostmapView& map, const Pose2& pose, double dt, VelocityCommand* out);
+
+    /// 在路径上找第一个「要横穿」的隧道口（按路径顺序，且还没被车走过）。
+    /// @param entry_x 入口侧 x（+x 方向是 x0，-x 方向是 x1）
+    /// @param exit_x  出口侧 x
+    /// @param axis_y  通道轴线 y（矩形中心）
+    /// @param dir     穿越方向：+1 = +x，-1 = -x
+    bool find_gate(const Pose2& pose, double* entry_x, double* exit_x, double* axis_y,
+                   double* dir) const;
 
     /// 把外部地图拷一份，按 `inflate_radius` 膨胀成"安全层"：规划与自检都在它上面做。
     ///
@@ -232,6 +271,15 @@ class NavEngine {
     bool external_mode_{false};
     /// 最近一帧弧预演的比例（诊断用，不参与控制）。
     double last_arc_factor_{1.0};
+    /// 窄区接管状态：只在「洞口前」这一段激活，过出口就交回普通控制。
+    GateAlignController gate_{};
+    GateAlignParams gate_params_{};
+    bool gate_active_{false};
+    double gate_timer_s_{0.0};
+    double gate_entry_x_{0.0};
+    double gate_exit_x_{0.0};
+    double gate_axis_y_{0.0};
+    double gate_dir_{1.0};
 };
 
 } // namespace nav
