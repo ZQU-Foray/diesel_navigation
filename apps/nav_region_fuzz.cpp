@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
                           "start_clear,goal_clear,first_hit_x,first_hit_y,first_hit_yaw,"
                           "first_hit_clear,replans_at_hit,start_x,start_y,goal_x,goal_y,"
                           "gate_frames,gate_starts,gate_timeouts,gate_detected,"
-                          "end_x,end_y,end_yaw,error\n");
+                          "end_x,end_y,end_yaw,safety_clamps,error\n");
     }
 
     int reached = 0;
@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
                          "%d,%d,%d,%.2f,%.2f,%.3f,%d,%d,%d,%d,%d,"
                          "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,"
                          "%d,%d,%d,%d,"
-                         "%.3f,%.3f,%.3f,%d\n",
+                         "%.3f,%.3f,%.3f,%d,%d\n",
                          task, engine.status() == diesel::nav::NavStatus::kReached ? 1 : 0, step,
                          step * kDt, distance, min_c < 1e9 ? min_c : 0.0, my_hit, my_graze,
                          need ? 1 : 0, exited_far ? 1 : 0, engine.replan_count(), start_clear,
@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
                          hit_replans < 0 ? 0 : hit_replans, s.x, s.y, g.x, g.y, gate_frames,
                          engine.gate_start_count(), engine.gate_timeout_count(),
                          engine.gate_detected() ? 1 : 0, pose.x, pose.y, pose.yaw,
-                         static_cast<int>(engine.last_error()));
+                         engine.safety_clamp_count(), static_cast<int>(engine.last_error()));
         }
     }
     if (csv != nullptr) {
