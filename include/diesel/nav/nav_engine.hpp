@@ -57,6 +57,14 @@ class NavEngine {
         /// 上限受隧道限制：0.74 m 的洞，车 0.593，每侧余量 7.35 cm——
         /// 余量超过 ~4 cm 就会把隧道判成过不去。
         double footprint_margin{0.0};
+        /// 优先使用的**更大方壳余量**（米）：先按它规划，找不到路再退回 `footprint_margin`。
+        ///
+        /// 为什么：3 cm 只够"不重叠"，路径会贴着凸角走（实测只剩 2–3 cm），而纯追踪在弯道的
+        /// 跟踪误差 4–12 cm，于是过角时方壳角蹭上去（1000 组 413 帧）。
+        /// 5 cm 能把压墙帧压到 150，但会关掉一些本来能过的窄路（少 23 个到达）；
+        /// 两段式取了折中：能宽就宽，宽不过去再退回 3 cm。
+        /// 0 或 ≤ `footprint_margin` 表示关闭该策略（默认关，`shared.yaml` 里打开）。
+        double footprint_margin_strict{0.0};
         /// 膨胀层的**外半径与内半径之比**：规划图按 `radius` 内切、外到 `radius * span` 衰减。
         ///
         /// 只留 1.2 时，"贵"的只有贴着致死带那 0.064 m（0.32 → 0.384）——A\* 于是贴着安全线拉直线，
@@ -307,6 +315,9 @@ class NavEngine {
     int gate_timeouts_{0};
     /// 本任务里该隧道已放弃（超时一次就不再反复重触发，交给普通控制换路/失败）。
     bool gate_abandoned_{false};
+    /// 当前生效的方壳余量：先试 `footprint_margin_strict`，规划失败再退回 `footprint_margin`。
+    /// 预演与执行都用它，保证与规划同一把尺子。
+    double active_footprint_margin_{0.0};
 };
 
 } // namespace nav

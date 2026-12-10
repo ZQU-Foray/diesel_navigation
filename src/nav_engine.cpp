@@ -417,7 +417,7 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) con
     // 为什么不用几点采样：墙的**角**可以从采样点之间捅进方壳内部而一个点都不碰
     // （四角 + 四边中点之间有 0.32 m 的空档，最多能捅进 0.16 m）。2026-12-02 反方向
     // 实跑就是这样——引擎说能走、驱动说被挡，车一路挤进死角。
-    const double half = std::max(0.0, options_.footprint_half_width + options_.footprint_margin);
+    const double half = std::max(0.0, options_.footprint_half_width + active_footprint_margin_);
     const double c = std::cos(pose.yaw);
     const double s = std::sin(pose.yaw);
     const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
@@ -559,6 +559,7 @@ void NavEngine::reset() {
     gate_starts_ = 0;
     gate_timeouts_ = 0;
     gate_abandoned_ = false;
+    active_footprint_margin_ = options_.footprint_margin;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -652,13 +653,27 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
 
     build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
-    // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
-    // 规划与执行用同一把尺子：方壳半宽 + 余量（余量给了就一并算进去）
-    planner_.set_footprint_half_width(options_.footprint_half_width + options_.footprint_margin);
-    // 全向控制器平时不转车头：规划按当前 yaw 判方壳，别给「斜着摆才过」的线。
-    planner_.set_footprint_yaw(pose.yaw);
+    // 规划与执行用同一把尺子：方壳半宽 + 当前生效的余量。
+    // 两段式：先按较大的 `footprint_margin_strict` 找路（离凸角远一点），
+    // 找不到再退回 `footprint_margin`（窄路才过得去）；执行/预演跟着用同一档。
+    const double base_margin = std::max(0.0, options_.footprint_margin);
+    const double strict_margin = options_.footprint_margin_strict;
     PlanningOptions options;
-    NavError error = planner_.plan(safe_, pose, goal, options, out);
+    planner_.set_footprint_yaw(pose.yaw);
+    auto attempt = [&](double margin) {
+        // 规划与执行先用同一档（宽优先）；执行卡住 1 s 由 `step()` 自动退回基础档。
+        active_footprint_margin_ = margin;
+        planner_.set_footprint_half_width(use_footprint ? options_.footprint_half_width + margin
+                                                        : 0.0);
+        out->clear();
+        return planner_.plan(safe_, pose, goal, options, out);
+    };
+    if (use_footprint && strict_margin > base_margin) {
+        if (attempt(strict_margin) == NavError::kNone) {
+            return NavError::kNone;
+        }
+    }
+    NavError error = attempt(base_margin);
     if (error == NavError::kNone) {
         return error;
     }
@@ -667,8 +682,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
-    out->clear();
-    error = planner_.plan(safe_, pose, goal, options, out);
+    error = attempt(base_margin);
     return error;
 }
 
@@ -857,6 +871,15 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         }
     }
     controller_.set_lookahead_scale(1.0);
+
+    // 5 cm 执行在柱角可能把车冻住：连续 1 s 没有向目标推进，就退回 3 cm 再试。
+    // （task 699 这种「贴角切内圈」的一直在挪、不会触发；西侧那批来回蹭的会触发。）
+    if (options_.footprint_margin_strict > options_.footprint_margin &&
+        active_footprint_margin_ > options_.footprint_margin && stall_timer_s_ >= 1.0) {
+        active_footprint_margin_ = options_.footprint_margin;
+        stall_timer_s_ = 0.0;
+        controller_.reset();
+    }
 
     if (!safe_found) {
         // 先退再跟：车贴墙、路径也贴墙时，直接跟只会撞。

@@ -132,6 +132,9 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.footprint_margin") {
         return read_number(key, value, &p.engine.footprint_margin, parse_double, ctx);
     }
+    if (key == "engine.footprint_margin_strict") {
+        return read_number(key, value, &p.engine.footprint_margin_strict, parse_double, ctx);
+    }
     if (key == "engine.collision_horizon_s") {
         return read_number(key, value, &p.engine.collision_horizon_s, parse_double, ctx);
     }
@@ -319,6 +322,9 @@ bool validate_params(const NavParams& params, std::string* error) {
     }
     if (!(params.engine.footprint_margin >= 0.0)) {
         return bad("engine.footprint_margin 不能为负（余量只加不减）");
+    }
+    if (params.engine.footprint_margin_strict < 0.0) {
+        return bad("engine.footprint_margin_strict 不能为负（0 = 关闭两段式余量）");
     }
     if (!(params.engine.collision_horizon_s >= 0.0)) {
         return bad("engine.collision_horizon_s 不能为负");
