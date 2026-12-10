@@ -109,7 +109,7 @@ bool NavEngine::find_gate(const Pose2& pose, double* entry_x, double* exit_x, do
 bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double dt,
                              VelocityCommand* out) {
     (void)map; // 净空与预演都读 safe_（区域表已放开的那张图）。
-    if (!options_.gate_align) {
+    if (!options_.gate_align || gate_abandoned_) {
         gate_active_ = false;
         return false;
     }
@@ -122,9 +122,14 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
         // 交回普通控制的条件：车已经过出口 `gate_exit_dist` 米（不是刚过线 5 cm）。
         // 2026-12-10 实测：刚过线就交回，车会在出口侧墙角把方壳蹭上去（8 个任务卡 8 s）——
         // 出口外 0.6 m 才是真正能转弯的地方。留 5 cm 余量，避免在目标点上「永远差一点」。
-        if (along > span + options_.gate_exit_dist - 0.05 ||
-            gate_timer_s_ > options_.gate_timeout_s) {
+        const bool timed_out = gate_timer_s_ > options_.gate_timeout_s;
+        if (along > span + options_.gate_exit_dist - 0.05 || timed_out) {
             // 整车过线（或超时）：交回普通控制，并把停滞基准重设到当前位置。
+            if (timed_out) {
+                ++gate_timeouts_;
+                // 同一个洞反复重试没有意义：本任务放弃接管，让普通控制换路或失败。
+                gate_abandoned_ = true;
+            }
             gate_active_ = false;
             controller_.reset(); // 接管期间控制器没跑，进度与限幅都要重新起步
             best_goal_distance_ = distance(here, Vec2{goal_.pose.x, goal_.pose.y});
@@ -132,18 +137,40 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
             has_baseline_ = true;
             return false;
         }
-        // GateAlign 输出世界系；转车体系后再做方壳预演。
+        // GateAlign 输出世界系；转车体系后再做三轴方壳预演。
         VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
-        const double factor = arc_free_factor(safe_, pose, cmd);
+        double factor = arc_free_factor_full(safe_, pose, cmd);
+        VelocityCommand chosen = cmd;
+        if (factor <= 0.0) {
+            // 退一步：先只横移（不前进）离开墙角，再不行只转向。
+            // 2026-12-10：只算前向时，接管想先横移 26 cm 对轴线会被预演否定，
+            // 车卡在洞口前 0.88 m 反复超时（127 个任务）。
+            VelocityCommand lateral = cmd;
+            lateral.vx = 0.0;
+            const double lateral_factor = arc_free_factor_full(safe_, pose, lateral);
+            if (lateral_factor > 0.0) {
+                chosen = lateral;
+                factor = lateral_factor;
+            } else {
+                VelocityCommand turn = cmd;
+                turn.vx = 0.0;
+                turn.vy = 0.0;
+                const double turn_factor = arc_free_factor_full(safe_, pose, turn);
+                if (turn_factor > 0.0) {
+                    chosen = turn;
+                    factor = turn_factor;
+                }
+            }
+        }
         last_arc_factor_ = factor;
         if (factor <= 0.0) {
             *out = VelocityCommand{};
             last_error_ = NavError::kNone;
             return true;
         }
-        cmd.vx *= factor;
-        cmd.vy *= factor;
-        *out = cmd;
+        chosen.vx *= factor;
+        chosen.vy *= factor;
+        *out = chosen;
         last_error_ = NavError::kNone;
         return true;
     }
@@ -162,6 +189,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
     if (!find_gate(pose, &entry_x, &exit_x, &axis_y, &dir)) {
         return false;
     }
+    gate_detected_ = true;
     // 必须还在洞口外侧、且至少留 10 cm 给对准段；已经压到线上就交给普通控制。
     if ((entry_x - pose.x) * dir < 0.10) {
         return false;
@@ -187,6 +215,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
     gate_.set_params(gate_params_);
     gate_.Reset();
     gate_active_ = true;
+    ++gate_starts_;
     gate_timer_s_ = 0.0;
     gate_entry_x_ = entry_x;
     gate_exit_x_ = exit_x;
@@ -194,7 +223,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
     gate_dir_ = dir;
 
     VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
-    const double factor = arc_free_factor(safe_, pose, cmd);
+    const double factor = arc_free_factor_full(safe_, pose, cmd);
     last_arc_factor_ = factor;
     if (factor <= 0.0) {
         *out = VelocityCommand{};
@@ -460,6 +489,29 @@ double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
     return 1.0;
 }
 
+double NavEngine::arc_free_factor_full(const CostmapView& map, const Pose2& pose,
+                                       const VelocityCommand& cmd) const {
+    const double horizon = options_.collision_horizon_s;
+    if (!(horizon > 0.0)) {
+        return 1.0;
+    }
+    const double step = std::max(0.02, options_.collision_step_s);
+    const int steps = std::max(1, static_cast<int>(std::ceil(horizon / step)));
+    Pose2 p = pose;
+    for (int i = 1; i <= steps; ++i) {
+        p.yaw = normalize_angle(p.yaw + cmd.omega * step);
+        const double c = std::cos(p.yaw);
+        const double s = std::sin(p.yaw);
+        p.x += (cmd.vx * c - cmd.vy * s) * step;
+        p.y += (cmd.vx * s + cmd.vy * c) * step;
+        if (footprint_blocked(map, p)) {
+            const double free_ratio = static_cast<double>(i - 1) / static_cast<double>(steps);
+            return free_ratio > 0.0 ? free_ratio : 0.0;
+        }
+    }
+    return 1.0;
+}
+
 bool NavEngine::segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const {
     const double length = std::hypot(b.x - a.x, b.y - a.y);
     const double step = std::max(0.01, map.resolution() * 0.5);
@@ -503,6 +555,10 @@ void NavEngine::reset() {
     gate_timer_s_ = 0.0;
     gate_.Reset();
     gate_params_ = GateAlignParams{};
+    gate_detected_ = false;
+    gate_starts_ = 0;
+    gate_timeouts_ = 0;
+    gate_abandoned_ = false;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -517,6 +573,10 @@ void NavEngine::set_external_path(const Path& path) {
     gate_active_ = false;
     gate_timer_s_ = 0.0;
     gate_.Reset();
+    gate_detected_ = false;
+    gate_starts_ = 0;
+    gate_timeouts_ = 0;
+    gate_abandoned_ = false;
     goal_.pose = path.back();
     goal_.require_heading = false;
     goal_.xy_tolerance = 0.20;
@@ -536,6 +596,10 @@ NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const 
     gate_active_ = false;   // 换目标时旧隧道的接管必须作废
     gate_timer_s_ = 0.0;
     gate_.Reset();
+    gate_detected_ = false;
+    gate_starts_ = 0;
+    gate_timeouts_ = 0;
+    gate_abandoned_ = false;
     replans_ = 0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;

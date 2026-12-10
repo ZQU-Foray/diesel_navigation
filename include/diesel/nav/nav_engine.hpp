@@ -168,6 +168,18 @@ class NavEngine {
     bool gate_active() const {
         return gate_active_;
     }
+    /// 本任务里是否检测到「路径要横穿隧道」（诊断用；与是否真的接管无关）。
+    bool gate_detected() const {
+        return gate_detected_;
+    }
+    /// 本任务里窄区接管启动过几次。
+    int gate_start_count() const {
+        return gate_starts_;
+    }
+    /// 本任务里窄区接管因超时交回普通控制的次数。
+    int gate_timeout_count() const {
+        return gate_timeouts_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -238,8 +250,17 @@ class NavEngine {
     ///
     /// 1.0 = 整段弧都安全；0.0 = 一动就压墙（此时该停下让恢复行为接管）。
     /// 用比例而不是"几档速度"，是因为离散档会让车在 0.9 倍和 0.5 倍之间反复跳。
+    /// @note 只按前向 vx 推演；横向分量见 `arc_free_factor_full`（窄区接管专用）。
     double arc_free_factor(const CostmapView& map, const Pose2& pose,
                            const VelocityCommand& cmd) const;
+
+    /// 三轴预演（vx + vy + omega）：窄区接管专用。
+    ///
+    /// 为什么接管要用它：接管常需要「先横移对准轴线」，而 `arc_free_factor` 只算前向，
+    /// 会把横向修正一票否决——2026-12-10 实测 127 个任务因此卡在洞口前 0.88 m、反复超时。
+    /// 普通跟线仍用前向版：开环预测横向分量会在弯道把「本来能拐过去的角」误判成撞墙。
+    double arc_free_factor_full(const CostmapView& map, const Pose2& pose,
+                                const VelocityCommand& cmd) const;
 
     /// 车到路径的最短距离（用于偏离判定）。
     double distance_to_path(const Pose2& pose) const;
@@ -280,6 +301,12 @@ class NavEngine {
     double gate_exit_x_{0.0};
     double gate_axis_y_{0.0};
     double gate_dir_{1.0};
+    /// 诊断计数：本任务内是否检测到隧道、启动/超时次数。
+    bool gate_detected_{false};
+    int gate_starts_{0};
+    int gate_timeouts_{0};
+    /// 本任务里该隧道已放弃（超时一次就不再反复重触发，交给普通控制换路/失败）。
+    bool gate_abandoned_{false};
 };
 
 } // namespace nav
