@@ -655,6 +655,8 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
     // 规划与执行用同一把尺子：方壳半宽 + 余量（余量给了就一并算进去）
     planner_.set_footprint_half_width(options_.footprint_half_width + options_.footprint_margin);
+    // 全向控制器平时不转车头：规划按当前 yaw 判方壳，别给「斜着摆才过」的线。
+    planner_.set_footprint_yaw(pose.yaw);
     PlanningOptions options;
     NavError error = planner_.plan(safe_, pose, goal, options, out);
     if (error == NavError::kNone) {

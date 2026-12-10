@@ -138,12 +138,13 @@ bool footprint_free(const CostmapView& map, const Vec2& center, double yaw, doub
 ///
 /// @param half 方壳半宽；> 0 时每个采样点还按**该段方向**做一次旋转方壳校验——
 ///             长捷径的朝向可能与原折线不同，只按格心判会把「斜穿窄口」放过去。
-bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to, double half) {
+bool line_of_sight(const CostmapView& map, const Vec2& from, const Vec2& to, double half,
+                   double fixed_yaw = -1.0) {
     const double dx = to.x - from.x;
     const double dy = to.y - from.y;
     const double length = std::sqrt(dx * dx + dy * dy);
     const double step = map.resolution() * 0.5;
-    const double yaw = (length > 1e-9) ? std::atan2(dy, dx) : 0.0;
+    const double yaw = fixed_yaw >= 0.0 ? fixed_yaw : ((length > 1e-9) ? std::atan2(dy, dx) : 0.0);
     const int samples = std::max(2, static_cast<int>(std::ceil(length / std::max(1e-6, step))));
     for (int i = 0; i <= samples; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(samples);
@@ -395,8 +396,10 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                 if (!map.grid_to_world(nx, ny, &neighbor_world)) {
                     continue;
                 }
-                const double edge_yaw = std::atan2(neighbor_world.y - current_world.y,
-                                                   neighbor_world.x - current_world.x);
+                const double edge_yaw = params_.footprint_yaw >= 0.0
+                                            ? params_.footprint_yaw
+                                            : std::atan2(neighbor_world.y - current_world.y,
+                                                         neighbor_world.x - current_world.x);
                 if (!footprint_free(map, neighbor_world, edge_yaw, params_.footprint_half_width)) {
                     continue;
                 }
@@ -458,7 +461,8 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
             for (size_t next = anchor + 2; next < cells.size(); ++next) {
                 best_chain += segment_cost(map, cells[next - 1], cells[next], params_.cost_weight,
                                            params_.prefer_weight);
-                if (!line_of_sight(map, cells[anchor], cells[next], params_.footprint_half_width)) {
+                if (!line_of_sight(map, cells[anchor], cells[next], params_.footprint_half_width,
+                                   params_.footprint_yaw)) {
                     continue;
                 }
                 const double direct = segment_cost(map, cells[anchor], cells[next],
@@ -483,8 +487,8 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
         // 终点位姿——那一段没人判过。实测（2026-12-07）左上→右下就是这条末段斜切墙角，
         // 方壳校验 −0.118 m。失败就退回未平滑的格链（糙但合法）。
         if (params_.footprint_half_width > 0.0 && !reduced.empty() &&
-            !line_of_sight(map, reduced.back(), Vec2{goal.x, goal.y},
-                           params_.footprint_half_width)) {
+            !line_of_sight(map, reduced.back(), Vec2{goal.x, goal.y}, params_.footprint_half_width,
+                           params_.footprint_yaw)) {
             reduced = cells;
         }
     } else {
