@@ -65,6 +65,15 @@ class NavEngine {
         /// 两段式取了折中：能宽就宽，宽不过去再退回 3 cm。
         /// 0 或 ≤ `footprint_margin` 表示关闭该策略（默认关，`shared.yaml` 里打开）。
         double footprint_margin_strict{0.0};
+        /// 窄档要被选中，必须比宽档**短多少米**（`footprint_margin_strict` 的第二半）。
+        ///
+        /// 为什么需要：原来的兜底条件是「宽档**规划失败**才退窄档」，于是宽档只要绕得出去
+        /// （哪怕绕全场）就永不退让。2026-12-10 仿真：同一条 0.74 m 的洞，起点差 2 cm，
+        /// 宽档从「10 点直穿」变成「85 点绕行」，绕行途中沿墙磨 14 s、err=5 失败。
+        /// 现在两档都算：窄档明显更短才选它；差得不多仍选宽档（多留 2 cm 给跟踪误差）。
+        /// 0.5 m 的依据：绕行 vs 直穿差的是米级，而普通拐弯的取舍在几十厘米内——
+        /// 取 0.5 m 只会把「真绕远了」的挑出来，不会因为走线微调来回换。
+        double margin_prefer_gain{0.5};
         /// 膨胀层的**外半径与内半径之比**：规划图按 `radius` 内切、外到 `radius * span` 衰减。
         ///
         /// 只留 1.2 时，"贵"的只有贴着致死带那 0.064 m（0.32 → 0.384）——A\* 于是贴着安全线拉直线，
@@ -209,6 +218,10 @@ class NavEngine {
     /// 本任务里输出安全阀削过几帧指令（诊断用：0 说明预演已经够细，不需要它兜底）。
     int safety_clamp_count() const {
         return safety_clamps_;
+    }
+    /// 本任务里「宽档找到了路、但窄档明显更短所以选了窄档」的次数（诊断用）。
+    int margin_downgrade_count() const {
+        return margin_downgrades_;
     }
     const Options& options() const {
         return options_;
@@ -357,6 +370,8 @@ class NavEngine {
     double active_footprint_margin_{0.0};
     /// 诊断计数：输出安全阀削过几帧（含削到零速）。
     int safety_clamps_{0};
+    /// 诊断计数：宽档能走、但窄档明显更短而降档的次数。
+    int margin_downgrades_{0};
 };
 
 } // namespace nav

@@ -666,6 +666,7 @@ void NavEngine::reset() {
     gate_abandoned_ = false;
     active_footprint_margin_ = options_.footprint_margin;
     safety_clamps_ = 0;
+    margin_downgrades_ = 0;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -766,20 +767,51 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     const double strict_margin = options_.footprint_margin_strict;
     PlanningOptions options;
     planner_.set_footprint_yaw(pose.yaw);
-    auto attempt = [&](double margin) {
-        // 规划与执行先用同一档（宽优先）；执行卡住 1 s 由 `step()` 自动退回基础档。
-        active_footprint_margin_ = margin;
+    auto attempt = [&](double margin, Path* path) {
         planner_.set_footprint_half_width(use_footprint ? options_.footprint_half_width + margin
                                                         : 0.0);
-        out->clear();
-        return planner_.plan(safe_, pose, goal, options, out);
+        path->clear();
+        return planner_.plan(safe_, pose, goal, options, path);
+    };
+    auto path_length = [](const Path& path) {
+        double total = 0.0;
+        for (size_t i = 1; i < path.size(); ++i) {
+            total += std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
+        }
+        return total;
     };
     if (use_footprint && strict_margin > base_margin) {
-        if (attempt(strict_margin) == NavError::kNone) {
+        Path wide;
+        if (attempt(strict_margin, &wide) == NavError::kNone) {
+            // 宽档能找到路，**不代表它就是该走的那条**：兜底条件原来写的是「规划失败」，
+            // 于是宽档只要绕得出去（哪怕是绕全场）就永不退让。2026-12-10 仿真实测：
+            // 同一条 0.74 m 的洞，起点差 2 cm，宽档就从「10 点直穿」变成「85 点绕行」，
+            // 绕行途中沿墙磨 14 s、err=5 失败。
+            // 现在两档都算，窄档**明显更短**就选窄档；差得不多仍选宽档（多留 2 cm 给跟踪误差）。
+            //
+            // 只在这条宽档**绕出天际**时才多算一次：A* 带方壳边校验在这张图上一次 0.3–0.8 s
+            // （2026-12-10 实测），无条件算两遍等于把这笔开销翻倍（1000 组压测墙钟
+            // 0.45 → 0.67 s/任务，而这一批任务里降档一次都没触发）。
+            // 门槛取「比直线还长 50% 且至少多 0.5 m」：普通绕墙 1.1–1.3 倍不进来，真绕远才进来。
+            const double straight = std::hypot(goal.x - pose.x, goal.y - pose.y);
+            const double wide_len = path_length(wide);
+            if (wide_len > straight * 1.5 + options_.margin_prefer_gain) {
+                Path narrow;
+                if (attempt(base_margin, &narrow) == NavError::kNone &&
+                    path_length(narrow) + options_.margin_prefer_gain < wide_len) {
+                    ++margin_downgrades_;
+                    active_footprint_margin_ = base_margin;
+                    *out = narrow;
+                    return NavError::kNone;
+                }
+            }
+            active_footprint_margin_ = strict_margin;
+            *out = wide;
             return NavError::kNone;
         }
     }
-    NavError error = attempt(base_margin);
+    active_footprint_margin_ = base_margin;
+    NavError error = attempt(base_margin, out);
     if (error == NavError::kNone) {
         return error;
     }
@@ -788,7 +820,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
-    error = attempt(base_margin);
+    error = attempt(base_margin, out);
     return error;
 }
 

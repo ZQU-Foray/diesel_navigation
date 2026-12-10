@@ -183,6 +183,9 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.safety_margin") {
         return read_number(key, value, &p.engine.safety_margin, parse_double, ctx);
     }
+    if (key == "engine.margin_prefer_gain") {
+        return read_number(key, value, &p.engine.margin_prefer_gain, parse_double, ctx);
+    }
 
     if (key == "astar.cost_weight") {
         return read_number(key, value, &p.astar.cost_weight, parse_double, ctx);
@@ -331,6 +334,9 @@ bool validate_params(const NavParams& params, std::string* error) {
     }
     if (params.engine.footprint_margin_strict < 0.0) {
         return bad("engine.footprint_margin_strict 不能为负（0 = 关闭两段式余量）");
+    }
+    if (!(params.engine.margin_prefer_gain >= 0.0)) {
+        return bad("engine.margin_prefer_gain 不能为负（0 = 谁短选谁）");
     }
     if (!(params.engine.collision_horizon_s >= 0.0)) {
         return bad("engine.collision_horizon_s 不能为负");
