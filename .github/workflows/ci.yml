@@ -21,6 +21,19 @@ jobs:
 
   cxx:
     uses: ZQU-Foray/.github/.github/workflows/ci-cxx.yml@main
+    with:
+      lint-c-setup-python: true
+      cxx-python-version: '3.12'
+      lint-c-install-name: 'Install clang-format'
+      lint-c-install-run: |
+        python -m pip install --disable-pip-version-check "clang-format==23.1.5"
+        echo "--- 实际使用的 clang-format ---"
+        command -v clang-format
+        clang-format --version
+        case "$(clang-format --version)" in
+          *"clang-format version 23.1.5"*) ;;
+          *) echo "::error::clang-format 版本不是 23.1.5，格式判定不可信"; exit 1 ;;
+        esac
 
   ros2:
     uses: ZQU-Foray/.github/.github/workflows/ci-ros2.yml@main
