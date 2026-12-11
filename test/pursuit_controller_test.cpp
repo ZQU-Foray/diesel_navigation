@@ -222,6 +222,200 @@ void test_heading_alignment_at_goal() {
     check(std::fabs(command.omega) > 1e-6, "align: omega is produced when heading off");
 }
 
+/// 差速底盘：横向需求必须折成转向，指令里不许出现 vy。
+///
+/// 场景：车在原地朝 +x，但前视点在正侧方（+y）。全向底盘会直接给 vy；
+/// 差速底盘只能「先摆正车头」，所以要看到 vy == 0、omega 明显不为 0，
+/// 而且前向速度被 cos 折掉。
+void test_differential_folds_lateral_into_turn() {
+    diesel::nav::PursuitParams omni;
+    diesel::nav::PursuitController omni_controller(omni);
+
+    diesel::nav::PursuitParams diff = omni;
+    diff.differential_drive = true;
+    diesel::nav::PursuitController diff_controller(diff);
+
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{0.0, 0.0, 1.5707963});
+    path.push_back(diesel::nav::Pose2{0.0, 2.0, 1.5707963});
+    const diesel::nav::Pose2 pose{0.0, 0.0, 0.0};
+
+    diesel::nav::VelocityCommand omni_cmd;
+    diesel::nav::VelocityCommand diff_cmd;
+    check(omni_controller.compute(pose, path, 0.05, &omni_cmd) == diesel::nav::NavError::kNone,
+          "diff: omni ok");
+    check(diff_controller.compute(pose, path, 0.05, &diff_cmd) == diesel::nav::NavError::kNone,
+          "diff: diff ok");
+
+    check(std::fabs(omni_cmd.vy) > 1e-3, "diff: omni still uses lateral velocity");
+    check(std::fabs(diff_cmd.vy) < 1e-9, "diff: lateral velocity is zeroed");
+    check(diff_cmd.omega > 1e-3, "diff: turn command is produced");
+    check(std::fabs(diff_cmd.vx) < std::hypot(omni_cmd.vx, omni_cmd.vy) + 1e-9,
+          "diff: forward speed is discounted by cos(heading error)");
+    check(diff_cmd.omega <= diff.max_omega + 1e-9, "diff: omega respects max_omega");
+}
+
+/// 指令必须是**车体系**量：车头歪着走直线，修正方向也要跟着车头走。
+///
+/// 场景：路径沿 +x 铺在 y=0，车就在路径上，但车头已经偏了 +45°。
+/// 正确做法是往右下修（omega < 0）；如果拿世界系方向当车体系发，
+/// atan2(vy, vx) 会算成 0°，omega ≈ 0，车就顶着 45° 一路斜着冲出去。
+/// 2026-12-02 实跑就是这样：隧道之后航向 -13°~-45° 的斜段一路画圈、切内圈 0.5~1.0 m。
+void test_command_is_in_body_frame() {
+    diesel::nav::PursuitParams omni;
+    diesel::nav::PursuitController omni_controller(omni);
+
+    diesel::nav::PursuitParams diff = omni;
+    diff.differential_drive = true;
+    diesel::nav::PursuitController diff_controller(diff);
+
+    diesel::nav::Path path;
+    for (int i = 0; i <= 40; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0});
+    }
+    const diesel::nav::Pose2 pose{0.2, 0.0, 0.7853982}; // 车头 +45°
+
+    diesel::nav::VelocityCommand omni_cmd;
+    diesel::nav::VelocityCommand diff_cmd;
+    check(omni_controller.compute(pose, path, 0.05, &omni_cmd) == diesel::nav::NavError::kNone,
+          "body frame: omni ok");
+    check(diff_controller.compute(pose, path, 0.05, &diff_cmd) == diesel::nav::NavError::kNone,
+          "body frame: diff ok");
+
+    check(omni_cmd.vy < -1e-3, "body frame: omni vy is negative in the car frame");
+    check(diff_cmd.omega < -0.5, "body frame: diff turns right when yaw is left of the path");
+
+    // 车头正对路径时两种底盘都该是「直着走」：差速不给 omega、全向没有 vy。
+    // 注意要换新控制器：同一个实例还带着上一帧的 last_command_，变化率限幅
+    // 会把上一帧的横向速度慢慢放掉，这里测的就不是"对齐时的需求"了。
+    diesel::nav::PursuitController omni_fresh(omni);
+    diesel::nav::PursuitController diff_fresh(diff);
+    const diesel::nav::Pose2 straight{0.2, 0.0, 0.0};
+    diesel::nav::VelocityCommand omni_straight;
+    diesel::nav::VelocityCommand diff_straight;
+    omni_fresh.compute(straight, path, 0.05, &omni_straight);
+    diff_fresh.compute(straight, path, 0.05, &diff_straight);
+    check(std::fabs(omni_straight.vy) < 1e-6, "body frame: no lateral demand when aligned");
+    check(std::fabs(diff_straight.omega) < 1e-6, "body frame: no turn when aligned");
+}
+
+/// 起步先原地转向：车头背对路径时**只转不走**（nav2 RPP 的 rotate_to_heading）。
+///
+/// 差速车一边转一边往前蹭会蹭出大弧：2026-12-02 反方向实跑时车头 -41°、路径要
+/// 往 +139° 走，纯追踪边转边冲，偏出 0.67 m，最后卡在内角。
+void test_rotate_to_heading_before_moving() {
+    diesel::nav::PursuitParams params;
+    params.differential_drive = true;
+    params.rotate_to_heading = true;
+    params.rotate_to_heading_min_angle = 0.785;
+    params.rotate_to_heading_omega = 1.2;
+    diesel::nav::PursuitController controller(params);
+
+    const diesel::nav::Path path = make_straight_path(); // 沿 +x 的一条直线
+    // 车头朝 -x（背对路径），人站在路径起点上
+    const diesel::nav::Pose2 backwards{0.10, 0.0, 3.14159265358979324};
+    diesel::nav::VelocityCommand cmd;
+    check(controller.compute(backwards, path, 0.05, &cmd) == diesel::nav::NavError::kNone,
+          "rotate: compute ok");
+    check(std::fabs(cmd.vx) < 1e-9, "rotate: no forward motion while turning");
+    // 正好 180° 时转向的符号由浮点符号决定（+π 或 -π），只要求"确实在按设定速率转"。
+    check(std::fabs(std::fabs(cmd.omega) - params.rotate_to_heading_omega) < 1e-6,
+          "rotate: turns at the configured rate");
+    check(std::fabs(cmd.omega) <= params.rotate_to_heading_omega + 1e-9,
+          "rotate: uses the configured rotate rate");
+
+    // 车头已经对正：这一帧起不再原地转，正常往前走。
+    const diesel::nav::Pose2 aligned{0.10, 0.0, 0.0};
+    diesel::nav::VelocityCommand cmd2;
+    check(controller.compute(aligned, path, 0.05, &cmd2) == diesel::nav::NavError::kNone,
+          "rotate: aligned compute ok");
+    check(std::fabs(cmd2.vx) > 1e-6, "rotate: drives once aligned");
+}
+
+/// 贴墙降速：净空小于 cost_scaling_dist 时按比例降（nav2 RPP 的 cost regulation）。
+void test_clearance_scaling_slows_down() {
+    diesel::nav::PursuitParams params;
+    params.max_linear = 1.0;
+    params.cost_scaling_dist = 0.60;
+    params.cost_scaling_min_ratio = 0.35;
+    // 一条够长的直线（10 m）：否则 40 帧就到头了，比的是"到点减速"而不是"贴墙降速"。
+    diesel::nav::Path path;
+    for (int i = 0; i <= 200; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0});
+    }
+    const diesel::nav::Pose2 start{0.10, 0.0, 0.0};
+
+    // 跑几十帧再比：第一帧被变化率限幅压着（6 m/s² × 0.05 s = 0.3 m/s），
+    // 两边都会被压到同一档，看不出差别。
+    diesel::nav::PursuitController far(params);
+    diesel::nav::Pose2 free_pose = start;
+    diesel::nav::VelocityCommand free_cmd;
+    for (int i = 0; i < 40; ++i) {
+        far.compute(free_pose, path, 0.05, &free_cmd);
+        free_pose.x += free_cmd.vx * 0.05;
+    }
+
+    diesel::nav::PursuitController near(params);
+    near.set_clearance(0.30); // 0.30 / 0.60 = 0.5 倍
+    diesel::nav::Pose2 near_pose = start;
+    diesel::nav::VelocityCommand near_cmd;
+    for (int i = 0; i < 40; ++i) {
+        near.compute(near_pose, path, 0.05, &near_cmd);
+        near_pose.x += near_cmd.vx * 0.05;
+    }
+
+    check(near_cmd.vx < free_cmd.vx * 0.6, "clearance: slows down near a wall");
+    check(near_cmd.vx > 1e-3, "clearance: still makes progress");
+
+    // 贴到极限也不能停死：min_ratio 是下限。
+    diesel::nav::PursuitController hug(params);
+    hug.set_clearance(0.05);
+    diesel::nav::VelocityCommand hug_cmd;
+    hug.compute(start, path, 0.05, &hug_cmd);
+    check(hug_cmd.vx > 1e-3, "clearance: never stalls completely");
+}
+
+/// Stanley 横向项的**符号**：车在线的左边要往右修，反之亦然。
+///
+/// 2026-12-04 实测踩到的就是这个：符号反了，横向项把车往线的外侧推，
+/// 车一边爬一边远离线，最后被碰撞预演按到 0.117 m/s。这种错纯靠跑车很难看出来
+/// （看上去"在动、也在转"），必须用单测钉死。
+void test_stanley_cross_track_sign() {
+    diesel::nav::PursuitParams params;
+    params.stanley = true;
+    params.differential_drive = true;
+    params.stanley_gain = 1.0;
+    params.stanley_speed_floor = 0.35;
+    params.heading_gain = 2.5;
+
+    diesel::nav::Path path;
+    for (int i = 0; i <= 100; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0}); // 沿 +x 的直线
+    }
+
+    // 车在线的左侧（y > 0）、车头已经和线平行 → 该往右（负 omega）修。
+    diesel::nav::PursuitController left(params);
+    diesel::nav::VelocityCommand cmd_left;
+    check(left.compute(diesel::nav::Pose2{1.00, 0.30, 0.0}, path, 0.05, &cmd_left) ==
+              diesel::nav::NavError::kNone,
+          "stanley: left ok");
+    check(cmd_left.omega < -1e-3, "stanley: car on the left steers right");
+
+    // 车在线的右侧（y < 0）→ 该往左（正 omega）修。
+    diesel::nav::PursuitController right(params);
+    diesel::nav::VelocityCommand cmd_right;
+    check(right.compute(diesel::nav::Pose2{1.00, -0.30, 0.0}, path, 0.05, &cmd_right) ==
+              diesel::nav::NavError::kNone,
+          "stanley: right ok");
+    check(cmd_right.omega > 1e-3, "stanley: car on the right steers left");
+
+    // 正好在线上、车头也正 → 不该有转向。
+    diesel::nav::PursuitController centred(params);
+    diesel::nav::VelocityCommand cmd_centre;
+    centred.compute(diesel::nav::Pose2{1.00, 0.0, 0.0}, path, 0.05, &cmd_centre);
+    check(std::fabs(cmd_centre.omega) < 1e-6, "stanley: no turn when on the line");
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +428,11 @@ int main() {
     test_straight_line_has_no_curvature();
     test_goal_stop_respects_rate_limit();
     test_heading_alignment_at_goal();
+    test_differential_folds_lateral_into_turn();
+    test_command_is_in_body_frame();
+    test_rotate_to_heading_before_moving();
+    test_clearance_scaling_slows_down();
+    test_stanley_cross_track_sign();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

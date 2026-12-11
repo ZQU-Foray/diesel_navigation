@@ -15,6 +15,7 @@ add_library(diesel_navigation
   src/nav_engine.cpp
   src/params.cpp
   src/regions.cpp
+  src/gate_align.cpp
 )
 add_library(diesel::Navigation ALIAS diesel_navigation)
 
@@ -113,6 +114,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(regions_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME regions_test COMMAND regions_test)
+
+add_executable(gate_align_test test/gate_align_test.cpp)
+target_link_libraries(gate_align_test PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gate_align_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME gate_align_test COMMAND gate_align_test)
+
+# ---- 窄区对准的离线压测（真 PGM + 场景表）----
+add_executable(nav_align_fuzz apps/nav_align_fuzz.cpp)
+target_link_libraries(nav_align_fuzz PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nav_align_fuzz PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+add_executable(nav_region_fuzz apps/nav_region_fuzz.cpp)
+target_link_libraries(nav_region_fuzz PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(nav_region_fuzz PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
 
 # ---- ROS 2 适配层（可选）----
 # 核心库**不依赖 ROS**：找不到 ROS 2 时整个目标跳过，纯 CMake 构建照常可用。

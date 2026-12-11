@@ -41,6 +41,21 @@ class NavEngine {
         /// 默认取 **0.32**（半宽 + 约 23 mm 余量）——比它小就等于让车贴着墙走；
         /// 取到 0.42（外接圆，能原地转）时 0.8 m 宽的隧道就过不去了。
         double robot_radius{0.32};
+        /// 车身方块的**实测半宽**（米）：碰撞预演按它判（593 mm 车 → 0.2965）。
+        ///
+        /// **不要拿 `robot_radius` 顶**：那是圆盘口径（半宽 + 约 23 mm 余量）。方壳在 45° 时
+        /// 角点在 0.2965×√2 = 0.419 m，用 0.32 算就是 0.4525 m——多出来的 3.4 cm 会把
+        /// 规划线本来留的余量吃光，车会"明明线能过、却一动也不动"（2026-12-02 实测）。
+        double footprint_half_width{0.2965};
+        /// 方壳**额外余量**（米）：判碰撞时按 `footprint_half_width + footprint_margin` 当车。
+        ///
+        /// 为什么需要：方壳校验只判"不重叠"，路径于是贴着墙皮走；控制器还有 1~2 cm 的
+        /// 跟踪误差，过拐角时方壳的角就压上去了。留 2 cm 余量实测把"压墙帧"从 898 降到 407
+        /// （300 组随机任务），到达率只掉 0.7 个百分点（2026-12-08）。
+        ///
+        /// 上限受隧道限制：0.74 m 的洞，车 0.593，每侧余量 7.35 cm——
+        /// 余量超过 ~4 cm 就会把隧道判成过不去。
+        double footprint_margin{0.0};
         /// 膨胀层的**外半径与内半径之比**：规划图按 `radius` 内切、外到 `radius * span` 衰减。
         ///
         /// 只留 1.2 时，"贵"的只有贴着致死带那 0.064 m（0.32 → 0.384）——A\* 于是贴着安全线拉直线，
@@ -61,6 +76,13 @@ class NavEngine {
         double preview_time_s{0.15};
         /// 撞上去就按这个比例减速（爬行），还不行为零速并重规划。
         double creep_scale{0.25};
+        /// 沿指令弧做车身碰撞预演的时间长度（秒）。0 = 退回旧的「单点 + 圆盘护栏」检查。
+        ///
+        /// 0.6 s 的依据：0.9 m/s 下能提前看见 0.54 m，比「投影 0.15 s（0.13 m）」多出四倍
+        /// 刹车距离；再长会把"远处还早着的拐角"也算成阻塞，车会无谓地停。
+        double collision_horizon_s{0.6};
+        /// 碰撞预演的时间步长（秒）：0.1 s 足够，再小只是多算。
+        double collision_step_s{0.1};
         /// 到点判定的朝向容差（弧度），只在 `NavGoal::require_heading` 为真时用。
         double heading_tolerance{0.05};
         /// 护栏膨胀的上限（× 车体半径）：正常情况按它留余量。
@@ -76,6 +98,13 @@ class NavEngine {
 
     NavEngine() = default;
     NavEngine(const AstarParams& planner_params, const PursuitParams& controller_params);
+
+    /// 外部路径模式（2026-12-02）：直接跟一条已经算好的路径，不走自己的规划。
+    ///
+    /// 用途：把「规划」交给更擅长的东西（例如 nav2 的 SmacPlanner，按方壳 + SE2 搜），
+    /// 本引擎只负责「跟线 + 判到达 + 偏离/停滞处理」。终点取路径最后一点。
+    /// @param path 至少两个点；少于两个点直接忽略
+    void set_external_path(const Path& path);
 
     /// 设目标并立刻规划一次。
     /// @return 规划成功返回 `kNone`；失败返回原因，此时状态为 `kFailed`。
@@ -111,6 +140,11 @@ class NavEngine {
     Options& options() {
         return options_;
     }
+
+    /// 最近一帧「弧预演」给出的速度比例（1 = 完全安全，0 = 一动就压墙）。诊断用。
+    double last_arc_factor() const {
+        return last_arc_factor_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -125,8 +159,20 @@ class NavEngine {
     /// 重新规划；成功则更新 `path_` 并回到 `kFollowing`。
     NavError replan(const CostmapView& map, const Pose2& pose);
 
-    /// 把外部地图拷一份，并按车体半径膨胀成"安全层"：规划与自检都在它上面做。
-    void build_safe_map(const CostmapView& map);
+    /// 窄区入口对齐（2026-12-02）：接近隧道口时先把车头摆正，再往里开。
+    ///
+    /// 差速车只有行进中的弧线转弯可用，而 A\* 给的线常从墙角直插洞口：车带着 20° 的歪
+    /// 进隧道，方壳的角一路磨墙（实测 31~47 帧压墙、最深插进 1.6 cm）。这里在离入口
+    /// 2.5 m 内、航向差 > 15° 时只转不走，θ ≤ 5° 再正常跟。只对差速底盘生效。
+    /// @return true 表示本周期已被它接管
+    bool align_before_narrow(const Pose2& pose, VelocityCommand* out);
+
+    /// 把外部地图拷一份，按 `inflate_radius` 膨胀成"安全层"：规划与自检都在它上面做。
+    ///
+    /// @param inflate_radius 圆盘膨胀半径（米）。**启用方壳校验时必须传 0**：
+    ///        方壳自己就是碰撞判据，再叠加圆盘等于双重计（0.82 m 隧道会被算成
+    ///        需要 0.62 m 净空，直接判死——2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
+    void build_safe_map(const CostmapView& map, double inflate_radius);
 
     /// 刹车用的"护栏地图"：只按半个车体半径膨胀——留一点余量，但不至于把窄口堵死。
     void build_guard_map(const CostmapView& map, double radius);
@@ -144,6 +190,17 @@ class NavEngine {
 
     /// 从 `a` 到 `b` 这一段（按格子采样）是否没有致死/未知格。
     bool segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const;
+
+    /// 这个位姿下，车身方块压到障碍了吗（9 点采样：四角 + 四边中点 + 中心）。
+    /// 半宽取 `options_.robot_radius`（0.32 ≥ 实测半宽 0.2965，含 2 cm 余量）。
+    bool footprint_blocked(const CostmapView& map, const Pose2& pose) const;
+
+    /// 按 (vx, omega) 从 pose 推演，返回**这一帧能安全走多远**（占 `collision_horizon_s` 的比例）。
+    ///
+    /// 1.0 = 整段弧都安全；0.0 = 一动就压墙（此时该停下让恢复行为接管）。
+    /// 用比例而不是"几档速度"，是因为离散档会让车在 0.9 倍和 0.5 倍之间反复跳。
+    double arc_free_factor(const CostmapView& map, const Pose2& pose,
+                           const VelocityCommand& cmd) const;
 
     /// 车到路径的最短距离（用于偏离判定）。
     double distance_to_path(const Pose2& pose) const;
@@ -171,6 +228,10 @@ class NavEngine {
     double best_goal_distance_{0.0};
     double stall_timer_s_{0.0};
     bool has_baseline_{false};
+    /// 外部路径模式：只跟外面给的线，不自己重规划（停滞/偏离都不换规划器）。
+    bool external_mode_{false};
+    /// 最近一帧弧预演的比例（诊断用，不参与控制）。
+    double last_arc_factor_{1.0};
 };
 
 } // namespace nav

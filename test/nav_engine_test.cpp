@@ -93,6 +93,39 @@ DriveResult drive(diesel::nav::NavEngine* engine, const diesel::nav::CostmapView
 }
 
 /// 走一条直线，必须真的到终点。
+/// 区域表里的隧道不能被「方壳预演」判死（2026-12-08 回归）。
+///
+/// 当天真 bug：`arc_free_factor` 与 `local_clearance` 读的是**原始图**，而区域表只作用在
+/// 派生图 `safe_`/`guard_` 上。于是隧道那一段在原始图里仍是实心黑墙——车一进洞口就被判
+/// 「前方压墙」，逐帧先退再跟，重规划三次耗尽（真图上表现为 x≈2.95 原地罚站约 10 秒）。
+///
+/// 这里造一堵整墙 + 一条只由区域表开出来的隧道：车必须穿过去。
+/// 谁把预演改回读原始图，这条会立刻红。
+void test_tunnel_region_is_not_dead() {
+    diesel::nav::Costmap map = make_open_map();
+    // 竖墙：x ∈ [2.00, 2.60]，整列致死
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    // 隧道：y ∈ [2.15, 2.95]，靠区域表 force_open 打开
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    const DriveResult r = drive(&engine, map, diesel::nav::Pose2{0.50, 2.55, 0.0},
+                                diesel::nav::Pose2{3.50, 2.55, 0.0});
+    check(r.status == diesel::nav::NavStatus::kReached,
+          "engine: 走区域表开出来的隧道能到（预演不能用原始图判死）");
+    check(r.final_distance <= 0.15, "engine: 穿隧道后终点误差在容差内");
+}
+
 void test_reaches_goal() {
     const diesel::nav::Costmap map = make_open_map();
     diesel::nav::NavEngine engine;
@@ -377,6 +410,41 @@ void test_nonzero_origin_alignment() {
     check(crossings == 0, "origin: path never crosses a wall on a shifted map");
 }
 
+/// 沿指令弧看**车身方块**：撞墙前要提前停，而不是贴上去。
+///
+/// 旧的检查只把指令投影 0.15 s（0.9 m/s 下 0.13 m）、只看一个点、只按圆盘护栏；
+/// 现在推演 0.6 s（约 0.54 m）并按 593 方壳的 9 个点判。差别就是"提前 0.4 m 收脚"。
+void test_arc_collision_stops_before_wall() {
+    diesel::nav::Costmap map = make_open_map();
+    const int wall_ix = static_cast<int>(2.00 / kRes);
+    for (int iy = 0; iy < kH; ++iy) {
+        map.set_cost(wall_ix, iy, diesel::nav::kCostLethal);
+        map.set_cost(wall_ix + 1, iy, diesel::nav::kCostLethal);
+    }
+
+    diesel::nav::NavEngine engine;
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{1.00, 1.50, 0.0});
+    path.push_back(diesel::nav::Pose2{3.50, 1.50, 0.0}); // 这条线是故意穿墙的
+    engine.set_external_path(path);
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double half = engine.options().robot_radius;
+    const double touch_x = 2.00 - half; // 车身前缘碰到墙的位置
+    for (int i = 0; i < 400; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * std::cos(pose.yaw) * kDt;
+        pose.y += cmd.vx * std::sin(pose.yaw) * kDt;
+        pose.yaw += cmd.omega * kDt;
+        if (pose.x > touch_x) {
+            break;
+        }
+    }
+    check(pose.x < touch_x, "arc: stops before the footprint touches the wall");
+    check(pose.x > 1.20, "arc: actually approached the wall (not frozen at start)");
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +458,8 @@ int main() {
     test_reset_keeps_params();
     test_rejects_invalid_input();
     test_nonzero_origin_alignment();
+    test_arc_collision_stops_before_wall();
+    test_tunnel_region_is_not_dead();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

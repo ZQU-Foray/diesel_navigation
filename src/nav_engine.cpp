@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 namespace diesel {
@@ -40,7 +41,74 @@ double normalize_angle(double a) {
 
 } // namespace
 
-void NavEngine::build_safe_map(const CostmapView& map) {
+bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
+    // 只对差速底盘做：全向车不需要这个动作。
+    if (!controller_.params().differential_drive || preferred_regions_.empty() ||
+        path_.size() < 2) {
+        return false;
+    }
+    const Vec2 here{pose.x, pose.y};
+    // 车已经在隧道里了：交给控制器，别再让它转身（否则会在洞里打转）。
+    for (const RectRegion& region : preferred_regions_) {
+        if (region.contains(here)) {
+            return false;
+        }
+    }
+    // 路径上第一个落在隧道区域里的点 = 入口
+    const Pose2* entry = nullptr;
+    for (const Pose2& point : path_) {
+        for (const RectRegion& region : preferred_regions_) {
+            if (region.contains(Vec2{point.x, point.y})) {
+                entry = &point;
+                break;
+            }
+        }
+        if (entry != nullptr) {
+            break;
+        }
+    }
+    if (entry == nullptr) {
+        return false; // 这条路径不进隧道
+    }
+    const double distance = std::hypot(entry->x - here.x, entry->y - here.y);
+    if (distance > 3.5 || distance < 0.5) {
+        return false; // 还远；或太近、没有转身的余地
+    }
+    // 通道走向：入口后面那个路径点的方向（比拿车的位置猜符号稳）
+    const Pose2* next = nullptr;
+    for (size_t i = 0; i + 1 < path_.size(); ++i) {
+        if (&path_[i] == entry) {
+            next = &path_[i + 1];
+            break;
+        }
+    }
+    if (next == nullptr) {
+        return false;
+    }
+    double axis_x = next->x - entry->x;
+    double axis_y = next->y - entry->y;
+    const double axis_len = std::hypot(axis_x, axis_y);
+    if (axis_len < 1e-6) {
+        return false;
+    }
+    axis_x /= axis_len;
+    axis_y /= axis_len;
+    const double target_yaw = std::atan2(axis_y, axis_x);
+    const double error = normalize_angle(target_yaw - pose.yaw);
+    constexpr double kEnterRad = 12.0 * 3.14159265358979323846 / 180.0;
+    constexpr double kExitRad = 5.0 * 3.14159265358979323846 / 180.0;
+    if (std::fabs(error) < kEnterRad) {
+        return false; // 误差不大（含已对正的情况），正常跟就行，别抖
+    }
+    const double gain = controller_.params().heading_gain;
+    const double limit = controller_.params().max_omega;
+    *out = VelocityCommand{0.0, 0.0, std::max(-limit, std::min(limit, error * gain))};
+    last_error_ = NavError::kNone;
+    (void)kExitRad;
+    return true;
+}
+
+void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     std::string error;
     // 每次都从原图重建：动态障碍会变，缓存一份旧的比不做更危险。
     if (safe_.width() != map.width() || safe_.height() != map.height() ||
@@ -51,7 +119,7 @@ void NavEngine::build_safe_map(const CostmapView& map) {
     }
     // 清成未知，再用静态层把非未知格刷进来（set_static_layer 内部会 reset）。
     safe_.set_static_layer(map, &error);
-    const double radius = std::max(0.0, options_.robot_radius);
+    const double radius = std::max(0.0, inflate_radius);
     if (radius > 0.0) {
         // 内切半径 = 车体半径：这个距离内一律致死，规划自然走中间。
         // 外半径 = radius * span：越大，规划器越愿意离墙远一点（见 Options::inflation_span）。
@@ -147,6 +215,82 @@ double NavEngine::local_clearance(const CostmapView& map, const Vec2& point) con
     return best == std::numeric_limits<double>::max() ? options_.robot_radius * 2.0 : best;
 }
 
+bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose) const {
+    // 精确判定：把方壳看成一个旋转矩形，扫它 AABB 里的每个格子，做"格心是否在矩形内"。
+    //
+    // 为什么不用几点采样：墙的**角**可以从采样点之间捅进方壳内部而一个点都不碰
+    // （四角 + 四边中点之间有 0.32 m 的空档，最多能捅进 0.16 m）。2026-12-02 反方向
+    // 实跑就是这样——引擎说能走、驱动说被挡，车一路挤进死角。
+    const double half = std::max(0.0, options_.footprint_half_width + options_.footprint_margin);
+    const double c = std::cos(pose.yaw);
+    const double s = std::sin(pose.yaw);
+    const double reach = half * (std::fabs(c) + std::fabs(s)); // AABB 半边长
+
+    int ix0 = 0;
+    int iy0 = 0;
+    int ix1 = 0;
+    int iy1 = 0;
+    if (!map.world_to_grid(Vec2{pose.x - reach, pose.y - reach}, &ix0, &iy0) ||
+        !map.world_to_grid(Vec2{pose.x + reach, pose.y + reach}, &ix1, &iy1)) {
+        return true; // 车身压到图外，当墙
+    }
+    ix0 = std::max(0, ix0);
+    iy0 = std::max(0, iy0);
+    ix1 = std::min(map.width() - 1, ix1);
+    iy1 = std::min(map.height() - 1, iy1);
+
+    for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            if (map.cost_at(ix, iy) != kCostLethal) {
+                continue;
+            }
+            // 格心（含半格容差）到车体系，再看在不在方壳里。
+            Vec2 center{};
+            if (!map.grid_to_world(ix, iy, &center)) {
+                continue;
+            }
+            const double dx = center.x - pose.x;
+            const double dy = center.y - pose.y;
+            const double lx = c * dx + s * dy;
+            const double ly = -s * dx + c * dy;
+            // 只判格心（和 nav2 的 footprint costmap 同口径）。
+            // 原来这里额外加了 res*0.5：等于把方壳每边放大 1.25 cm、对角多 1.8 cm，
+            // 在净空 0.438 m 的地方（方壳对角 0.419）就误判成压墙，车被冻住。
+            if (std::fabs(lx) <= half && std::fabs(ly) <= half) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
+                                  const VelocityCommand& cmd) const {
+    const double horizon = options_.collision_horizon_s;
+    if (!(horizon > 0.0)) {
+        return 1.0;
+    }
+    const double step = std::max(0.02, options_.collision_step_s);
+    const int steps = std::max(1, static_cast<int>(std::ceil(horizon / step)));
+    Pose2 p = pose;
+    for (int i = 1; i <= steps; ++i) {
+        // 差速车：先转再走（和仿真/实车的一阶近似一致）。
+        p.yaw = normalize_angle(p.yaw + cmd.omega * step);
+        p.x += cmd.vx * std::cos(p.yaw) * step;
+        p.y += cmd.vx * std::sin(p.yaw) * step;
+        if (footprint_blocked(map, p)) {
+            const double free_ratio = static_cast<double>(i - 1) / static_cast<double>(steps);
+            // 只判"第一步就撞"：那种情况这一帧就该停，交给恢复行为。
+            // （原来还乘了 |vx|，速度一低就恒判死——车只要慢下来就再也走不动。）
+            if (free_ratio <= 0.0) {
+                return 0.0;
+            }
+            return free_ratio;
+        }
+    }
+    return 1.0;
+}
+
 bool NavEngine::segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const {
     const double length = std::hypot(b.x - a.x, b.y - a.y);
     const double step = std::max(0.01, map.resolution() * 0.5);
@@ -188,8 +332,30 @@ void NavEngine::reset() {
     has_baseline_ = false;
 }
 
+void NavEngine::set_external_path(const Path& path) {
+    if (path.size() < 2) {
+        last_error_ = NavError::kNoPath;
+        status_ = NavStatus::kFailed;
+        return;
+    }
+    path_ = path;
+    external_mode_ = true;
+    goal_.pose = path.back();
+    goal_.require_heading = false;
+    goal_.xy_tolerance = 0.20;
+    controller_.reset();
+    status_ = NavStatus::kFollowing;
+    last_error_ = NavError::kNone;
+    replans_ = 0;
+    stall_timer_s_ = 0.0;
+    const Pose2 start = path.front();
+    best_goal_distance_ = std::hypot(goal_.pose.x - start.x, goal_.pose.y - start.y);
+    has_baseline_ = true;
+}
+
 NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const Pose2& pose) {
     goal_ = goal;
+    external_mode_ = false; // 走回自己规划的模式
     replans_ = 0;
     stall_timer_s_ = 0.0;
     has_baseline_ = false;
@@ -234,8 +400,17 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
         return NavError::kGoalInLethal;
     }
 
-    build_safe_map(map);
+    // 方壳校验开着时，规划图**不再按圆盘预膨胀**：方壳就是碰撞判据，
+    // 再叠一层 0.32 等于把 0.82 m 的隧道算成要 0.62 m 净空，直接被判死
+    // （2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
+    const bool use_footprint = options_.footprint_half_width > 0.0;
+    const double plan_inflate = use_footprint ? 0.0 : options_.robot_radius;
+
+    build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
+    // 规划与执行用同一把尺子：把方壳半宽灌进规划器（0 = 关闭，退回圆盘口径）。
+    // 规划与执行用同一把尺子：方壳半宽 + 余量（余量给了就一并算进去）
+    planner_.set_footprint_half_width(options_.footprint_half_width + options_.footprint_margin);
     PlanningOptions options;
     NavError error = planner_.plan(safe_, pose, goal, options, out);
     if (error == NavError::kNone) {
@@ -243,7 +418,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     }
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
-    build_safe_map(map);
+    build_safe_map(map, plan_inflate);
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     out->clear();
@@ -354,8 +529,14 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         return NavError::kNone;
     }
 
+    // 1.5) 进窄区前先摆正车头（差速车专用；接管了就直接返回）。
+    if (align_before_narrow(pose, out)) {
+        return NavError::kNone;
+    }
+
     // 2) 偏离路径太远 → 重规划（贴着旧路径硬走只会越走越偏）。
-    if (path_.size() >= 2 && distance_to_path(pose) > options_.deviation_replan_dist) {
+    if (!external_mode_ && path_.size() >= 2 &&
+        distance_to_path(pose) > options_.deviation_replan_dist) {
         const NavError error = replan(map, pose);
         if (error != NavError::kNone) {
             return error;
@@ -370,7 +551,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         has_baseline_ = true;
     } else {
         stall_timer_s_ += dt;
-        if (stall_timer_s_ >= options_.stall_window_s) {
+        if (stall_timer_s_ >= options_.stall_window_s && !external_mode_) {
             last_error_ = NavError::kProgressStalled;
             const NavError error = replan(map, pose);
             if (error != NavError::kNone) {
@@ -386,11 +567,19 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // 上下限都可由参数给：下限压得太低会把车放进"实车会蹭墙"的缝里
     // （2026-11-10 实测：半径按 0.25 假设时最小净空 0.11 m；按实测车体 593 mm 重算后，
     //  0.6 × 0.32 = 0.192 m 才够），所以这个值是要拿来权衡的，不该写死。
-    const double here_clear = local_clearance(map, Vec2{pose.x, pose.y});
+    // 外部路径模式下 set_goal/replan 没跑过，safe_ 还是空的；这里补一次，
+    // 保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
+    if (safe_.width() != map.width() || safe_.height() != map.height()) {
+        const bool use_footprint = options_.footprint_half_width > 0.0;
+        build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
+    }
+
+    const double here_clear = local_clearance(safe_, Vec2{pose.x, pose.y});
     const double guard_radius =
         std::min(options_.robot_radius * options_.guard_ratio_max,
                  std::max(options_.robot_radius * options_.guard_floor_ratio, here_clear * 0.8));
     build_guard_map(map, guard_radius);
+    controller_.set_clearance(here_clear); // 贴墙降速用：净空越小越慢
     const double scales[4] = {1.0, 0.65, 0.4, 0.2};
     VelocityCommand chosen{};
     bool safe_found = false;
@@ -401,13 +590,16 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         if (err != NavError::kNone) {
             continue;
         }
-        const Vec2 here{pose.x, pose.y};
-        const double v = std::hypot(candidate.vx, candidate.vy);
-        const double horizon = std::max(0.10, v * options_.preview_time_s);
-        const double scale_dir = v > 1e-9 ? horizon / v : 0.0;
-        const Vec2 ahead{pose.x + candidate.vx * scale_dir, pose.y + candidate.vy * scale_dir};
-        if (segment_clear(guard_, here, ahead)) {
+        // 沿指令弧 + 车身方块预演：按"能安全走多远"给速度（nav2 RPP 的时间-碰撞比例）。
+        // 方壳预演用
+        // safe_：区域表只作用在派生图上，原始图里隧道仍是黑墙，拿它判会卡死洞口（2026-12-08
+        // 实测）。
+        const double factor = arc_free_factor(safe_, pose, candidate);
+        last_arc_factor_ = factor;
+        if (factor > 0.0) {
             chosen = candidate;
+            chosen.vx *= factor;
+            chosen.vy *= factor;
             safe_found = true;
             break;
         }
@@ -420,7 +612,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         // 只认"远离最近障碍"不够——最近那面墙可能在地图边缘，退无可退（2026-11-07 边缘角落 case）。
         {
             const Vec2 here{pose.x, pose.y};
-            const double here_clear = local_clearance(map, here);
+            const double here_clear = local_clearance(safe_, here);
             const double probe = std::max(0.3, options_.robot_radius * 1.2);
             double best_clear = here_clear;
             Vec2 best_dir{0.0, 0.0};
@@ -431,7 +623,7 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                 if (!segment_clear(map, here, ahead)) {
                     continue;
                 }
-                const double clear = local_clearance(map, ahead);
+                const double clear = local_clearance(safe_, ahead);
                 if (clear > best_clear + 0.01) {
                     best_clear = clear;
                     best_dir = dir;
@@ -439,7 +631,16 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
             }
             if (best_dir.x != 0.0 || best_dir.y != 0.0) {
                 const double speed = controller_.params().max_linear * 0.3;
-                *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
+                if (controller_.params().differential_drive) {
+                    // 差速底盘没有横向自由度：把「退」投影到车头方向，投影为负就倒车。
+                    // 原实现直接发 vx/vy，差速车会把 vy 丢掉——侧向那次等于没动。
+                    const double along =
+                        best_dir.x * std::cos(pose.yaw) + best_dir.y * std::sin(pose.yaw);
+                    const double vx = (std::fabs(along) > 0.2) ? speed * along : -speed * 0.6;
+                    *out = VelocityCommand{vx, 0.0, 0.0};
+                } else {
+                    *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
+                }
                 last_error_ = NavError::kNone;
                 return NavError::kNone;
             }
