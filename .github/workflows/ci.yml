@@ -17,6 +17,9 @@
 #   - 修正 find 的 -o 与 -not 优先级问题（补括号），并为 xargs 加 -r / -print0。
 
 name: CI
+permissions:
+  contents: read
+
 
 on:
   push:
@@ -30,16 +33,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 检测是否存在 Python 代码
         id: detect
         shell: bash
         run: |
-          if find . -name '*.py' -not -path './.git/*' | grep -q .; then
+          mapfile -t hits < <(git ls-files -- '*.py')
+          if [ "${#hits[@]}" -gt 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
+            # 自检：git 探测未命中时，检查工作区是否有「未跟踪且未被 .gitignore 忽略」的同类文件；
+            # 有则说明探测口径与仓库布局不符，直接失败，避免把「没探测到」伪装成「不需要跑」。
+            mapfile -t stray < <(git ls-files --others --exclude-standard -- '*.py')
+            if [ "${#stray[@]}" -gt 0 ]; then
+              echo "::error::git 探测未命中，但工作区存在未跟踪的同类文件（${stray[0]}），探测逻辑与仓库布局不符，拒绝静默跳过"
+              exit 1
+            fi
             echo "未发现 Python 代码，跳过。"
+
           fi
 
       - name: Set up Python
@@ -66,17 +80,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 检测是否存在 C/C++ 代码
         id: detect
         shell: bash
         run: |
-          if find . \( -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) \
-               -not -path './.git/*' | grep -q .; then
+          mapfile -t hits < <(git ls-files -- '*.c' '*.h' '*.cpp' '*.hpp')
+          if [ "${#hits[@]}" -gt 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
+            # 自检：git 探测未命中时，检查工作区是否有「未跟踪且未被 .gitignore 忽略」的同类文件；
+            # 有则说明探测口径与仓库布局不符，直接失败，避免把「没探测到」伪装成「不需要跑」。
+            mapfile -t stray < <(git ls-files --others --exclude-standard -- '*.c' '*.h' '*.cpp' '*.hpp')
+            if [ "${#stray[@]}" -gt 0 ]; then
+              echo "::error::git 探测未命中，但工作区存在未跟踪的同类文件（${stray[0]}），探测逻辑与仓库布局不符，拒绝静默跳过"
+              exit 1
+            fi
             echo "未发现 C/C++ 代码，跳过。"
+
           fi
 
       - name: Install clang-format
@@ -96,17 +120,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 检测是否存在 Python 测试
         id: detect
         shell: bash
         run: |
-          if find . \( -name 'test_*.py' -o -name '*_test.py' \) \
-               -not -path './.git/*' | grep -q .; then
+          mapfile -t hits < <(git ls-files -- '*test_*.py' '*_test.py')
+          if [ "${#hits[@]}" -gt 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
+            # 自检：git 探测未命中时，检查工作区是否有「未跟踪且未被 .gitignore 忽略」的同类文件；
+            # 有则说明探测口径与仓库布局不符，直接失败，避免把「没探测到」伪装成「不需要跑」。
+            mapfile -t stray < <(git ls-files --others --exclude-standard -- '*test_*.py' '*_test.py')
+            if [ "${#stray[@]}" -gt 0 ]; then
+              echo "::error::git 探测未命中，但工作区存在未跟踪的同类文件（${stray[0]}），探测逻辑与仓库布局不符，拒绝静默跳过"
+              exit 1
+            fi
             echo "未发现 Python 测试，跳过。"
+
           fi
 
       - name: Set up Python
@@ -126,8 +160,9 @@ jobs:
 
       - name: Run tests
         if: steps.detect.outputs.found == 'true'
-        run: pytest -v
-
+        run: |
+          mapfile -t tests < <(git ls-files -- '*test_*.py' '*_test.py')
+          python -m pytest -v "${tests[@]}"
   # ---- ROS 2 构建与测试 ----
   # 适用于 colcon 工作空间仓库（如 foray_navigation）。
   # 仓库内不存在 package.xml 时整个作业自动跳过，故可安全保留在通用模板里。
@@ -136,16 +171,27 @@ jobs:
     container: ros:humble
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 检测是否为 ROS 2 仓库
         id: detect
         shell: bash
         run: |
-          if find . -name package.xml -not -path './.git/*' | grep -q .; then
+          mapfile -t hits < <(git ls-files -- '*package.xml')
+          if [ "${#hits[@]}" -gt 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
+            # 自检：git 探测未命中时，检查工作区是否有「未跟踪且未被 .gitignore 忽略」的同类文件；
+            # 有则说明探测口径与仓库布局不符，直接失败，避免把「没探测到」伪装成「不需要跑」。
+            mapfile -t stray < <(git ls-files --others --exclude-standard -- '*package.xml')
+            if [ "${#stray[@]}" -gt 0 ]; then
+              echo "::error::git 探测未命中，但工作区存在未跟踪的同类文件（${stray[0]}），探测逻辑与仓库布局不符，拒绝静默跳过"
+              exit 1
+            fi
             echo "未发现 ROS 2 package，跳过 ROS 2 构建。"
+
           fi
 
       - name: 安装依赖 (rosdep)
