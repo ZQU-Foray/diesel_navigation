@@ -132,16 +132,6 @@ double square_clearance(const diesel::nav::CostmapView& map, const std::vector<f
     return best;
 }
 
-bool in_region(const std::vector<diesel::nav::RectRegion>& regions, double x, double y) {
-    const diesel::nav::Vec2 p{x, y};
-    for (const auto& r : regions) {
-        if (r.contains(p)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -313,7 +303,8 @@ int main(int argc, char** argv) {
         std::vector<std::array<double, 4>> trace;
         double min_c = 1e9;
         double distance = 0.0;
-        bool entered_any = false;
+        // 每条隧道一个状态：0=还没进、1=从西侧进、2=从东侧进、3=已经穿过去
+        std::vector<int> tunnel_state(regions.size(), 0);
         bool exited_far = false;
         bool gate_seen = false;
         int gate_frames = 0;
@@ -328,6 +319,7 @@ int main(int argc, char** argv) {
         const double goal_clear = square_clearance(map, field, g.x, g.y, 0.0);
         for (; step < kMaxSteps; ++step) {
             diesel::nav::VelocityCommand cmd{};
+            const diesel::nav::Pose2 before = pose; // 本拍积分前的位姿：穿透统计要用
             const diesel::nav::NavError err = engine.step(map, pose, kDt, &cmd);
             if (engine.gate_active()) {
                 gate_seen = true;
@@ -364,19 +356,6 @@ int main(int argc, char** argv) {
                                  static_cast<size_t>(hx)];
                 }
             }
-            if (in_region(regions, pose.x, pose.y)) {
-                entered_any = true;
-            }
-            if (entered_any && need) {
-                for (const auto& r : regions) {
-                    if (!r.force_open) {
-                        continue;
-                    }
-                    if ((s.x < r.x0 && pose.x > r.x1) || (s.x > r.x1 && pose.x < r.x0)) {
-                        exited_far = true;
-                    }
-                }
-            }
             distance += std::hypot(cmd.vx, cmd.vy) * kDt;
             // cmd_vel 是车体系：先转再积分（2026-12-10；窄区接管会改 yaw，世界系积分会错）
             const double cy = std::cos(pose.yaw);
@@ -384,6 +363,39 @@ int main(int argc, char** argv) {
             pose.x += (cmd.vx * cy - cmd.vy * sy) * kDt;
             pose.y += (cmd.vx * sy + cmd.vy * cy) * kDt;
             pose.yaw += cmd.omega * kDt;
+            // 真穿透统计（2026-12-11 review P2）：必须**从一侧竖边进、再从另一侧竖边出**，
+            // 两次跨界都要在通道 y 范围内。原来的判据是「起点在一侧、当前在另一侧」，
+            // 同侧退出后从洞外绕到对面也会被记成穿洞——统计虚高。
+            for (size_t ri = 0; ri < regions.size(); ++ri) {
+                const auto& r = regions[ri];
+                if (!r.force_open || tunnel_state[ri] >= 3) {
+                    continue;
+                }
+                const double y_lo = std::min(r.y0, r.y1) - 0.05;
+                const double y_hi = std::max(r.y0, r.y1) + 0.05;
+                const double x_lo = std::min(r.x0, r.x1);
+                const double x_hi = std::max(r.x0, r.x1);
+                if (before.y < y_lo || before.y > y_hi || pose.y < y_lo || pose.y > y_hi) {
+                    continue;
+                }
+                if (tunnel_state[ri] == 0) {
+                    if (before.x < x_lo && pose.x >= x_lo) {
+                        tunnel_state[ri] = 1; // 从西侧进
+                    } else if (before.x > x_hi && pose.x <= x_hi) {
+                        tunnel_state[ri] = 2; // 从东侧进
+                    }
+                } else if (tunnel_state[ri] == 1) {
+                    if (before.x <= x_hi && pose.x > x_hi) {
+                        tunnel_state[ri] = 3;
+                        exited_far = true;
+                    }
+                } else if (tunnel_state[ri] == 2) {
+                    if (before.x >= x_lo && pose.x < x_lo) {
+                        tunnel_state[ri] = 3;
+                        exited_far = true;
+                    }
+                }
+            }
             if (my_hit >= 0 && trace_csv != nullptr) {
                 trace.push_back(std::array<double, 4>{pose.x, pose.y, pose.yaw, c});
             }
