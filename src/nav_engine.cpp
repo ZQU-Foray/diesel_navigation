@@ -53,52 +53,68 @@ bool NavEngine::find_gate(const Pose2& pose, double* entry_x, double* exit_x, do
     if (path_.size() < 2) {
         return false;
     }
-    for (size_t i = 0; i + 1 < path_.size(); ++i) {
-        const Pose2& a = path_[i];
-        const Pose2& b = path_[i + 1];
-        const double direction = (b.x >= a.x) ? 1.0 : -1.0;
-        for (const RectRegion& region : preferred_regions_) {
-            if (!region.force_open) {
+    for (const RectRegion& region : preferred_regions_) {
+        if (!region.force_open) {
+            continue;
+        }
+        const double x_lo = std::min(region.x0, region.x1);
+        const double x_hi = std::max(region.x0, region.x1);
+        const double y_lo = std::min(region.y0, region.y1);
+        const double y_hi = std::max(region.y0, region.y1);
+        const double center_y = 0.5 * (y_lo + y_hi);
+        // 只处理沿 x 的通道：判据是「从一侧竖边进、从另一侧竖边出，且整段都在通道 y 范围内」。
+        // 不拿矩形长短边推断——2027 隧道是 1.0 m 长 × 0.74 m 宽，长边就是通行方向，
+        // 但测试图上开口更宽时长短边会反过来。
+        //
+        // 为什么必须「进 + 出」两段都看到：原来只要**端点落在区域内**就算横穿，
+        // 于是从洞口同侧进出（折返、贴着洞口绕）也会触发接管——车被带过另一端，
+        // 35 s 内接管 10 次仍未到达（2026-12-11 review P1）。
+        bool inside = false;
+        double direction = 0.0;
+        double entry = 0.0;
+        double exit = 0.0;
+        for (size_t i = 0; i + 1 < path_.size(); ++i) {
+            const Pose2& a = path_[i];
+            const Pose2& b = path_[i + 1];
+            // 这一段必须整个落在通道 y 范围内（留 5 cm 容差），否则算「从旁边走了」。
+            const double ya = std::min(a.y, b.y);
+            const double yb = std::max(a.y, b.y);
+            if (ya < y_lo - 0.05 || yb > y_hi + 0.05) {
+                inside = false;
                 continue;
             }
-            const double x_lo = std::min(region.x0, region.x1);
-            const double x_hi = std::max(region.x0, region.x1);
-            const double y_lo = std::min(region.y0, region.y1);
-            const double y_hi = std::max(region.y0, region.y1);
-            // 只处理沿 x 的通道：判据是「段横穿 x 区间、且在两侧竖边处 y 都在通道内」。
-            // 不拿矩形长短边推断——2027 隧道是 1.0 m 长 × 0.74 m 宽，长边就是通行方向，
-            // 但测试图上开口更宽时长短边会反过来。
-            const bool a_in = a.x >= x_lo && a.x <= x_hi && a.y >= y_lo && a.y <= y_hi;
-            const bool b_in = b.x >= x_lo && b.x <= x_hi && b.y >= y_lo && b.y <= y_hi;
-            const bool straddles = (a.x < x_lo && b.x > x_hi) || (a.x > x_hi && b.x < x_lo);
-            if (!a_in && !b_in && !straddles) {
+            if (!inside) {
+                // 入边：朝 +x 走从 x_lo 进，朝 -x 走从 x_hi 进。
+                if (a.x < x_lo && b.x >= x_lo) {
+                    inside = true;
+                    direction = 1.0;
+                    entry = x_lo;
+                    exit = x_hi;
+                } else if (a.x > x_hi && b.x <= x_hi) {
+                    inside = true;
+                    direction = -1.0;
+                    entry = x_hi;
+                    exit = x_lo;
+                } else {
+                    continue;
+                }
+                // **不 continue**：A\* 做视线捷径后，一段可能直接横跨整个区域，
+                // 入边和出边落在同一段里（5 cm 栅格 + 1 m 长的洞很常见）。
+            }
+            // 已经进去了，再看有没有从**另一侧**出来。
+            const bool left_far =
+                (direction > 0.0) ? (a.x <= x_hi && b.x > x_hi) : (a.x >= x_lo && b.x < x_lo);
+            if (!left_far) {
                 continue;
             }
-            // 段在两条竖边处的 y 必须落在通道里（否则只是从旁边擦过）。
-            const double dx = b.x - a.x;
-            if (std::fabs(dx) < 1e-9) {
-                continue;
-            }
-            const double t_lo = (x_lo - a.x) / dx;
-            const double t_hi = (x_hi - a.x) / dx;
-            const bool cross_lo = t_lo >= -1e-6 && t_lo <= 1.0 + 1e-6 &&
-                                  a.y + (b.y - a.y) * t_lo >= y_lo - 0.05 &&
-                                  a.y + (b.y - a.y) * t_lo <= y_hi + 0.05;
-            const bool cross_hi = t_hi >= -1e-6 && t_hi <= 1.0 + 1e-6 &&
-                                  a.y + (b.y - a.y) * t_hi >= y_lo - 0.05 &&
-                                  a.y + (b.y - a.y) * t_hi <= y_hi + 0.05;
-            if (!cross_lo && !cross_hi && !a_in && !b_in) {
-                continue;
-            }
-            const double entry = direction > 0.0 ? x_lo : x_hi;
-            const double exit = direction > 0.0 ? x_hi : x_lo;
             // 已经走过这个口（入口在车身后）就不算「前方」。
             if ((entry - pose.x) * direction < -0.10) {
+                inside = false;
                 continue;
             }
             *entry_x = entry;
             *exit_x = exit;
-            *axis_y = 0.5 * (y_lo + y_hi);
+            *axis_y = center_y;
             *dir = direction;
             return true;
         }
@@ -667,6 +683,7 @@ void NavEngine::reset() {
     active_footprint_margin_ = options_.footprint_margin;
     safety_clamps_ = 0;
     margin_downgrades_ = 0;
+    safe_stamp_ = -1;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -759,6 +776,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     const double plan_inflate = use_footprint ? 0.0 : options_.robot_radius;
 
     build_safe_map(map, plan_inflate);
+    safe_stamp_ = map.stamp_ns();
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     // 规划与执行用同一把尺子：方壳半宽 + 当前生效的余量。
     // 两段式：先按较大的 `footprint_margin_strict` 找路（离凸角远一点），
@@ -818,6 +836,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
     build_safe_map(map, plan_inflate);
+    safe_stamp_ = map.stamp_ns();
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     error = attempt(base_margin, out);
@@ -929,9 +948,16 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
 
     // 1.2) 预演/净空要读 safe_：外部路径模式下 set_goal/replan 没跑过，这里补一次。
     //      保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
-    if (safe_.width() != map.width() || safe_.height() != map.height()) {
+    //
+    //      重建条件必须看**版本戳**，不能只看宽高：规划之后往同尺寸的地图里加障碍
+    //      （动态障碍就是这么进来的），宽高不变、内容变了，沿用旧 `safe_` 等于对障碍视而不见
+    //      —— 2026-12-11 review 实测「规划后加同尺寸障碍，车身重叠 7 帧」。
+    const int64_t map_stamp = map.stamp_ns();
+    if (safe_.width() != map.width() || safe_.height() != map.height() ||
+        safe_stamp_ != map_stamp) {
         const bool use_footprint = options_.footprint_half_width > 0.0;
         build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
+        safe_stamp_ = map_stamp;
     }
 
     // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。

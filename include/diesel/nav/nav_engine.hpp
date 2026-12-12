@@ -368,6 +368,9 @@ class NavEngine {
     /// 当前生效的方壳余量：先试 `footprint_margin_strict`，规划失败再退回 `footprint_margin`。
     /// 预演与执行都用它，保证与规划同一把尺子。
     double active_footprint_margin_{0.0};
+    /// `safe_` 是根据哪一版地图建的（`CostmapView::stamp_ns()`）。
+    /// 只比宽高会漏掉「同尺寸、内容变了」的动态障碍更新（2026-12-11 review P0）。
+    int64_t safe_stamp_{-1};
     /// 诊断计数：输出安全阀削过几帧（含削到零速）。
     int safety_clamps_{0};
     /// 诊断计数：宽档能走、但窄档明显更短而降档的次数。

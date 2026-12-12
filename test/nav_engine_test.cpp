@@ -527,6 +527,89 @@ void test_arc_collision_stops_before_wall() {
     check(pose.x > 1.20, "arc: actually approached the wall (not frozen at start)");
 }
 
+/// 从洞口**同侧**进出不能触发接管（2026-12-11 review P1）。
+///
+/// 原来的判据是「段的端点落在区域内就算横穿」，于是折返、贴着洞口绕圈都会接管，
+/// 车被带过另一端再也回不来（对方实测 35 s 内接管 10 次仍未到达）。
+/// 现在要求「从一侧竖边进、再从另一侧竖边出」。
+void test_gate_ignores_same_side_excursion() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    // 外部给一条「进洞口又原路退回来」的线：进的是左边、出的还是左边。
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{1.20, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{2.30, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{1.20, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{0.60, 2.55, 0.0});
+    engine.set_external_path(path);
+
+    diesel::nav::Pose2 pose{1.20, 2.55, 0.0};
+    for (int i = 0; i < 60; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+    }
+    check(engine.gate_start_count() == 0, "gate: 同侧进出不应触发接管");
+}
+
+/// 规划之后地图同尺寸更新（动态障碍就这么进来），安全阀必须看到新图（2026-12-11 review P0）。
+///
+/// 原来的重建条件只比宽高：宽高没变就沿用旧 `safe_`，于是对新增障碍视而不见
+/// ——对方实测车身与障碍重叠 7 帧。
+void test_guard_sees_same_size_map_update() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "guard: plan ok");
+
+    // 同一尺寸的新图：在车前方 0.5 m 处横一堵墙（初始化会推进版本戳）。
+    diesel::nav::Costmap updated;
+    std::string error;
+    check(updated.init(kW, kH, kRes, diesel::nav::Vec2{0.0, 0.0}, &error), "guard: init");
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 0; ix < kW; ++ix) {
+            updated.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 42; ++ix) {
+            updated.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    check(updated.stamp_ns() != map.stamp_ns(), "guard: 两张图版本戳不同");
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double wall_x = 0.025 + 0.05 * 38.0; // 墙的第一列中心
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(updated, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+    }
+    // 半宽 0.2965：车身前缘最多到 x=1.00+... 总之不能越过墙的第一列。
+    check(pose.x < wall_x - 0.15, "guard: 新图里的障碍把人挡住了（没有沿用旧图）");
+}
+
 } // namespace
 
 int main() {
@@ -543,6 +626,8 @@ int main() {
     test_arc_collision_stops_before_wall();
     test_tunnel_region_is_not_dead();
     test_gate_align_takes_over_tunnel();
+    test_gate_ignores_same_side_excursion();
+    test_guard_sees_same_size_map_update();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
