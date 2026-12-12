@@ -208,10 +208,25 @@ class NavNode : public rclcpp::Node {
     }
 
     void on_timer() {
+        // 实际周期必须量出来，不能写死 `kPeriod`：规划一次要 0.3–0.8 s，节点实测 200 ms
+        // 才发一次（≈5 Hz），而引擎按 50 ms 推进——安全阀只检查了指令前 50 ms 的运动，
+        // 后面 150 ms 完全没检查，隔离回放里 4 条路有 2 条因此压上墙
+        // （2026-12-11 review P1）。
+        const auto now = std::chrono::steady_clock::now();
+        double dt = kPeriod;
+        if (has_last_tick_) {
+            const double measured = std::chrono::duration<double>(now - last_tick_).count();
+            // 上限 0.5 s：再长说明这一拍被规划或别的东西卡住了，按 0.5 处理，
+            // 免得一次「跳跃式」预演把很远的地方也算进来；下限 10 ms 防抖。
+            dt = std::clamp(measured, 0.01, 0.50);
+        }
+        last_tick_ = now;
+        has_last_tick_ = true;
+
         geometry_msgs::msg::Twist cmd{}; // 默认零速
         if (engine_ != nullptr && has_map_ && has_pose_ && has_goal_) {
             VelocityCommand command{};
-            const NavError error = engine_->step(map_, pose_, kPeriod, &command);
+            const NavError error = engine_->step(map_, pose_, dt, &command);
             cmd.linear.x = command.vx;
             cmd.linear.y = command.vy;
             cmd.angular.z = command.omega;
@@ -238,7 +253,11 @@ class NavNode : public rclcpp::Node {
         cmd_pub_->publish(cmd);
     }
 
-    static constexpr double kPeriod = 0.05; ///< 与 control_rate 默认值一致（20 Hz）
+    static constexpr double kPeriod = 0.05; ///< `control_rate` 的标称周期；实际 dt 以实测为准
+
+    /// 上一拍的时间戳：`step()` 的 dt 用它算，不再假设定时器准。
+    std::chrono::steady_clock::time_point last_tick_{};
+    bool has_last_tick_{false};
 
     std::string params_file_;
     std::string robot_file_;
