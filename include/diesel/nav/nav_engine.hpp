@@ -223,6 +223,10 @@ class NavEngine {
     int margin_downgrade_count() const {
         return margin_downgrades_;
     }
+    /// 本任务里「斜航向兜底」触发几次：按起始航向的路绕开了洞，改按边方向重规划（诊断用）。
+    int gate_oblique_retry_count() const {
+        return gate_oblique_retries_;
+    }
     const Options& options() const {
         return options_;
     }
@@ -375,6 +379,8 @@ class NavEngine {
     int safety_clamps_{0};
     /// 诊断计数：宽档能走、但窄档明显更短而降档的次数。
     int margin_downgrades_{0};
+    /// 诊断计数：斜航向兜底触发了几次（按起始航向的路绕开了洞，改按边方向重规划）。
+    int gate_oblique_retries_{0};
 };
 
 } // namespace nav

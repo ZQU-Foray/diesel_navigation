@@ -610,6 +610,65 @@ void test_guard_sees_same_size_map_update() {
     check(pose.x < wall_x - 0.15, "guard: 新图里的障碍把人挡住了（没有沿用旧图）");
 }
 
+/// 斜航向起步不该把窄区排除掉（2026-12-11 review P1）。
+///
+/// 整条路径按「起始航向」判方壳时，45° 起步的方壳包围盒是 0.838 m，比 0.74 m 的洞还宽，
+/// 规划于是直接绕行；同一批位姿在 0° 起步时能直穿。修法是「本来就该穿洞但没穿」时
+/// 再按边方向规划一次，取那条穿洞的路（窄区接管会在洞口前把车摆正）。
+void test_oblique_start_still_takes_tunnel() {
+    diesel::nav::Costmap map = make_open_map();
+    // 墙 x∈[2.0, 2.6]、y∈[0, 2.0] 整片致死，靠区域表在 y∈[0.4, 1.14] 开一个 0.74 m 的洞。
+    for (int ix = 40; ix <= 51; ++ix) {
+        for (int iy = 0; iy <= 39; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 0.40;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 1.14;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.options().footprint_half_width = 0.2965; // 打开方壳校验（默认是关的）
+    engine.options().footprint_margin = 0.03;
+    engine.options().footprint_margin_strict = 0.05;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 0.77, 0.0};
+    // 45° 起步：方壳包围盒 0.838 m，按起始航向判就过不去 0.74 m 的洞。
+    check(
+        engine.set_goal(map, goal, diesel::nav::Pose2{0.60, 0.77, 3.14159265358979323846 / 4.0}) ==
+            diesel::nav::NavError::kNone,
+        "oblique: plan ok");
+    check(engine.gate_oblique_retry_count() > 0, "oblique: 触发了按边方向的重规划");
+
+    // 判「穿洞」要按线段看：视线捷径之后整条路可能只有两个点，洞里没有顶点。
+    bool through = false;
+    const diesel::nav::Path& path = engine.path();
+    for (size_t i = 1; i < path.size(); ++i) {
+        const auto& a = path[i - 1];
+        const auto& b = path[i];
+        if (std::min(a.y, b.y) < tunnel.y0 - 0.05 || std::max(a.y, b.y) > tunnel.y1 + 0.05) {
+            continue;
+        }
+        if ((a.x < tunnel.x0 && b.x > tunnel.x1) || (a.x > tunnel.x1 && b.x < tunnel.x0)) {
+            through = true;
+        }
+    }
+    if (!through) {
+        std::printf("DEBUG oblique: pts=%zu retries=%d\n", path.size(),
+                    engine.gate_oblique_retry_count());
+        for (const auto& p : path) {
+            std::printf("  (%.3f, %.3f)\n", p.x, p.y);
+        }
+    }
+    check(through, "oblique: 路径从洞里穿过去了（没有绕行）");
+}
+
 } // namespace
 
 int main() {
@@ -628,6 +687,7 @@ int main() {
     test_gate_align_takes_over_tunnel();
     test_gate_ignores_same_side_excursion();
     test_guard_sees_same_size_map_update();
+    test_oblique_start_still_takes_tunnel();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

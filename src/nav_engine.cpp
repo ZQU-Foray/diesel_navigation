@@ -46,6 +46,83 @@ VelocityCommand to_body(const Pose2& pose, const VelocityCommand& world) {
     return VelocityCommand{c * world.vx + s * world.vy, -s * world.vx + c * world.vy, world.omega};
 }
 
+/// 一条路径是否「从一侧竖边进、再从另一侧竖边出」某条通道。
+///
+/// 两处共用：`find_gate`（判断要不要接管）与 `plan_once`（判断选出来的路有没有绕开洞）。
+/// 判据必须要求**两侧边界都越过**，否则同侧折返、贴着洞口绕圈都会被当成穿洞
+/// （2026-12-11 review P1/P2）。
+struct GateCrossing {
+    bool found{false};
+    double entry{0.0};
+    double exit{0.0};
+    double dir{1.0};
+};
+
+GateCrossing find_crossing(const Path& path, const RectRegion& region) {
+    GateCrossing result;
+    const double x_lo = std::min(region.x0, region.x1);
+    const double x_hi = std::max(region.x0, region.x1);
+    const double y_lo = std::min(region.y0, region.y1);
+    const double y_hi = std::max(region.y0, region.y1);
+    bool inside = false;
+    double direction = 0.0;
+    double entry = 0.0;
+    double exit = 0.0;
+    for (size_t i = 0; i + 1 < path.size(); ++i) {
+        const Pose2& a = path[i];
+        const Pose2& b = path[i + 1];
+        // 这一段必须整个落在通道 y 范围内（留 5 cm 容差），否则算「从旁边走了」。
+        if (std::min(a.y, b.y) < y_lo - 0.05 || std::max(a.y, b.y) > y_hi + 0.05) {
+            inside = false;
+            continue;
+        }
+        if (!inside) {
+            if (a.x < x_lo && b.x >= x_lo) {
+                inside = true;
+                direction = 1.0;
+                entry = x_lo;
+                exit = x_hi;
+            } else if (a.x > x_hi && b.x <= x_hi) {
+                inside = true;
+                direction = -1.0;
+                entry = x_hi;
+                exit = x_lo;
+            } else {
+                continue;
+            }
+            // 不 continue：视线捷径后一段可能直接横跨整个区域（入边和出边落在同一段）。
+        }
+        const bool left_far =
+            (direction > 0.0) ? (a.x <= x_hi && b.x > x_hi) : (a.x >= x_lo && b.x < x_lo);
+        if (!left_far) {
+            continue;
+        }
+        result.found = true;
+        result.entry = entry;
+        result.exit = exit;
+        result.dir = direction;
+        return result;
+    }
+    return result;
+}
+
+/// 起点与终点分处通道两侧（= 这个任务本来就该穿洞，绕过去就是绕远）。
+bool gate_would_be_needed(const Pose2& from, const Pose2& goal, const RectRegion& region) {
+    if (!region.force_open) {
+        return false;
+    }
+    const double x_lo = std::min(region.x0, region.x1);
+    const double x_hi = std::max(region.x0, region.x1);
+    const double y_lo = std::min(region.y0, region.y1) - 0.05;
+    const double y_hi = std::max(region.y0, region.y1) + 0.05;
+    const bool from_side_ok = from.y >= y_lo && from.y <= y_hi;
+    const bool goal_side_ok = goal.y >= y_lo && goal.y <= y_hi;
+    if (!from_side_ok || !goal_side_ok) {
+        return false;
+    }
+    return (from.x < x_lo && goal.x > x_hi) || (from.x > x_hi && goal.x < x_lo);
+}
+
 } // namespace
 
 bool NavEngine::find_gate(const Pose2& pose, double* entry_x, double* exit_x, double* axis_y,
@@ -57,67 +134,22 @@ bool NavEngine::find_gate(const Pose2& pose, double* entry_x, double* exit_x, do
         if (!region.force_open) {
             continue;
         }
-        const double x_lo = std::min(region.x0, region.x1);
-        const double x_hi = std::max(region.x0, region.x1);
-        const double y_lo = std::min(region.y0, region.y1);
-        const double y_hi = std::max(region.y0, region.y1);
-        const double center_y = 0.5 * (y_lo + y_hi);
-        // 只处理沿 x 的通道：判据是「从一侧竖边进、从另一侧竖边出，且整段都在通道 y 范围内」。
-        // 不拿矩形长短边推断——2027 隧道是 1.0 m 长 × 0.74 m 宽，长边就是通行方向，
-        // 但测试图上开口更宽时长短边会反过来。
-        //
-        // 为什么必须「进 + 出」两段都看到：原来只要**端点落在区域内**就算横穿，
-        // 于是从洞口同侧进出（折返、贴着洞口绕）也会触发接管——车被带过另一端，
-        // 35 s 内接管 10 次仍未到达（2026-12-11 review P1）。
-        bool inside = false;
-        double direction = 0.0;
-        double entry = 0.0;
-        double exit = 0.0;
-        for (size_t i = 0; i + 1 < path_.size(); ++i) {
-            const Pose2& a = path_[i];
-            const Pose2& b = path_[i + 1];
-            // 这一段必须整个落在通道 y 范围内（留 5 cm 容差），否则算「从旁边走了」。
-            const double ya = std::min(a.y, b.y);
-            const double yb = std::max(a.y, b.y);
-            if (ya < y_lo - 0.05 || yb > y_hi + 0.05) {
-                inside = false;
-                continue;
-            }
-            if (!inside) {
-                // 入边：朝 +x 走从 x_lo 进，朝 -x 走从 x_hi 进。
-                if (a.x < x_lo && b.x >= x_lo) {
-                    inside = true;
-                    direction = 1.0;
-                    entry = x_lo;
-                    exit = x_hi;
-                } else if (a.x > x_hi && b.x <= x_hi) {
-                    inside = true;
-                    direction = -1.0;
-                    entry = x_hi;
-                    exit = x_lo;
-                } else {
-                    continue;
-                }
-                // **不 continue**：A\* 做视线捷径后，一段可能直接横跨整个区域，
-                // 入边和出边落在同一段里（5 cm 栅格 + 1 m 长的洞很常见）。
-            }
-            // 已经进去了，再看有没有从**另一侧**出来。
-            const bool left_far =
-                (direction > 0.0) ? (a.x <= x_hi && b.x > x_hi) : (a.x >= x_lo && b.x < x_lo);
-            if (!left_far) {
-                continue;
-            }
-            // 已经走过这个口（入口在车身后）就不算「前方」。
-            if ((entry - pose.x) * direction < -0.10) {
-                inside = false;
-                continue;
-            }
-            *entry_x = entry;
-            *exit_x = exit;
-            *axis_y = center_y;
-            *dir = direction;
-            return true;
+        // 判据：从一侧竖边进、再从另一侧竖边出（统一实现在 `find_crossing`）。
+        // 原来只要「端点落在区域内」就算横穿，于是从洞口同侧进出也会触发接管
+        // ——车被带过另一端（35 s 内接管 10 次，2026-12-11 review P1）。
+        const GateCrossing crossing = find_crossing(path_, region);
+        if (!crossing.found) {
+            continue;
         }
+        // 已经走过这个口（入口在车身后）就不算「前方」。
+        if ((crossing.entry - pose.x) * crossing.dir < -0.10) {
+            continue;
+        }
+        *entry_x = crossing.entry;
+        *exit_x = crossing.exit;
+        *axis_y = 0.5 * (std::min(region.y0, region.y1) + std::max(region.y0, region.y1));
+        *dir = crossing.dir;
+        return true;
     }
     return false;
 }
@@ -683,6 +715,7 @@ void NavEngine::reset() {
     active_footprint_margin_ = options_.footprint_margin;
     safety_clamps_ = 0;
     margin_downgrades_ = 0;
+    gate_oblique_retries_ = 0;
     safe_stamp_ = -1;
 }
 
@@ -798,6 +831,55 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
         }
         return total;
     };
+    // 斜航向兜底：整条路径按「起始航向」判方壳时，斜着起步会把 1 m 长、0.74 m 宽的洞直接排除，
+    // 于是绕行（2026-12-11 review P1：45° 起步 0/3 穿洞，同一起终点 0° 起步可直穿）。
+    // 修法：**本来就该穿洞、但选出来的路没穿**时，再按「边方向」规划一次（`footprint_yaw = -1`）；
+    // 那条路的方壳按行进方向判，窄区接管会在洞口前把车摆正，所以能执行。
+    auto finish = [&](NavError err, Path* path) {
+        if (err != NavError::kNone || !options_.gate_align || !use_footprint) {
+            return err;
+        }
+        bool needed = false;
+        for (const RectRegion& region : preferred_regions_) {
+            needed = needed || gate_would_be_needed(pose, goal, region);
+        }
+        if (!needed) {
+            return err;
+        }
+        for (const RectRegion& region : preferred_regions_) {
+            if (find_crossing(*path, region).found) {
+                return err; // 已经穿洞了，不用重算
+            }
+        }
+        planner_.set_footprint_yaw(-1.0);
+        Path rotated;
+        const NavError rotated_err = attempt(active_footprint_margin_, &rotated);
+        planner_.set_footprint_yaw(pose.yaw);
+        if (rotated_err == NavError::kNone) {
+            // 只有**不比绕行更长**才换成穿洞的路：否则会把一条本来就短的绕行
+            // 换成更长的洞内路线（1000 组实测平均耗时 4.74 → 4.92 s）。
+            double chosen_len = 0.0;
+            for (size_t i = 1; i < path->size(); ++i) {
+                chosen_len +=
+                    std::hypot((*path)[i].x - (*path)[i - 1].x, (*path)[i].y - (*path)[i - 1].y);
+            }
+            double rotated_len = 0.0;
+            for (size_t i = 1; i < rotated.size(); ++i) {
+                rotated_len +=
+                    std::hypot(rotated[i].x - rotated[i - 1].x, rotated[i].y - rotated[i - 1].y);
+            }
+            if (rotated_len <= chosen_len && rotated_len > 0.0) {
+                for (const RectRegion& region : preferred_regions_) {
+                    if (find_crossing(rotated, region).found) {
+                        ++gate_oblique_retries_;
+                        *path = rotated;
+                        return NavError::kNone;
+                    }
+                }
+            }
+        }
+        return err;
+    };
     if (use_footprint && strict_margin > base_margin) {
         Path wide;
         if (attempt(strict_margin, &wide) == NavError::kNone) {
@@ -820,18 +902,18 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
                     ++margin_downgrades_;
                     active_footprint_margin_ = base_margin;
                     *out = narrow;
-                    return NavError::kNone;
+                    return finish(NavError::kNone, out);
                 }
             }
             active_footprint_margin_ = strict_margin;
             *out = wide;
-            return NavError::kNone;
+            return finish(NavError::kNone, out);
         }
     }
     active_footprint_margin_ = base_margin;
     NavError error = attempt(base_margin, out);
     if (error == NavError::kNone) {
-        return error;
+        return finish(error, out);
     }
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
@@ -840,7 +922,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     error = attempt(base_margin, out);
-    return error;
+    return finish(error, out);
 }
 
 NavError NavEngine::replan(const CostmapView& map, const Pose2& pose) {
