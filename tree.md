@@ -36,7 +36,8 @@
 │   ├── costmap.hpp          分层代价图：静态/禁行/膨胀/动态
 │   ├── astar_planner.hpp    A* 全局寻路实现
 │   ├── pursuit_controller.hpp  纯追踪控制器实现
-│   ├── nav_engine.hpp       导航主循环：规划 → 跟踪 → 判到达 → 重规划
+│   ├── nav_engine.hpp       导航主循环：规划 → 跟踪 → 判到达 → 重规划；窄区接管
+│   ├── gate_align.hpp       两段式进窄区对准（对准段 + 进洞段）
 │   ├── params.hpp           参数集合 + 扁平 YAML 两级加载 + 合法性检查
 │   └── regions.hpp          区域表：隧道 / 偏好走廊（可覆盖原图致死格）
 ├── src/
@@ -44,14 +45,17 @@
 │   ├── costmap.cpp          分层代价图：静态/禁行/膨胀/动态
 │   ├── astar_planner.cpp    A* 全局寻路（8 邻接、禁斜穿犄角、视线捷径化）
 │   ├── pursuit_controller.cpp  纯追踪控制（全向、限幅、曲率与到点降速）
-│   ├── nav_engine.cpp       主循环 + 两级膨胀（安全层 / 护栏层）+ 起终点兜底 + 安全自检
+│   ├── nav_engine.cpp       主循环 + 两级膨胀（安全层 / 护栏层）+ 起终点兜底 + 安全自检 + 窄区接管
+│   ├── gate_align.cpp       两段式对准控制律（切段、限幅、贴墙降速）
 │   ├── params.cpp           扁平 YAML 解析：未知键报错、数值校验、文件:行 定位
 │   └── regions.cpp          区域表解析与应用：tunnel 可覆盖墙，preferred 不行
 ├── apps/
 │   ├── nav_demo.cpp         演示：内置地图或真实 PGM 上跑通「规划→跟踪→到达」
 │   ├── nav_trace.cpp        逐帧诊断：位姿/指令/净空/状态，可导 CSV
 │   ├── nav_plot.cpp         轨迹出图：CSV + 地图 → PPM（速度染色、起终点标记）
-│   └── nav_fuzz.cpp         随机压测：固定种子撒 N 组起终点，统计到达率/压墙帧/净空
+│   ├── nav_fuzz.cpp         随机压测：固定种子撒 N 组起终点，统计到达率/压墙帧/净空
+│   ├── nav_align_fuzz.cpp   窄区对准压测（feat/narrow-zone / PR #5）
+│   └── nav_region_fuzz.cpp  全图随机压测 + 撞墙热力（feat/narrow-zone / PR #5）
 ├── ros/
 │   ├── nav_node.cpp         ROS 2 适配层（可选构建）：map + odom + goal_pose → cmd_vel
 │   └── smoke_test.py        手动集成冒烟（rclpy；发地图+位姿+目标，看 cmd_vel 是否非零）
@@ -60,7 +64,8 @@
 │   ├── costmap_test.cpp     代价图分层、膨胀幂等、过期障碍、细窄禁行带
 │   ├── astar_planner_test.cpp  A* 用例（含隧道偏好）
 │   ├── pursuit_controller_test.cpp  控制器用例
-│   ├── nav_engine_test.cpp  主循环：到点、拒收致死目标、重规划、NaN/dt 边界
+│   ├── nav_engine_test.cpp  主循环：到点、拒收致死目标、重规划、NaN/dt 边界、窄区接管
+│   ├── gate_align_test.cpp  两段式对准：切段、反向、限幅、贴墙降速
 │   ├── params_test.cpp      参数：默认值、两级覆盖、错键/坏值/越界必须报错
 │   ├── regions_test.cpp     区域表：解析、两种类型语义（tunnel 可开墙、preferred 不行）
 │   └── types_test.cpp       兵种接口预留（只换数值、不改接口）

@@ -126,6 +126,21 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.stall_progress_m") {
         return read_number(key, value, &p.engine.stall_progress_m, parse_double, ctx);
     }
+    if (key == "engine.footprint_half_width") {
+        return read_number(key, value, &p.engine.footprint_half_width, parse_double, ctx);
+    }
+    if (key == "engine.footprint_margin") {
+        return read_number(key, value, &p.engine.footprint_margin, parse_double, ctx);
+    }
+    if (key == "engine.footprint_margin_strict") {
+        return read_number(key, value, &p.engine.footprint_margin_strict, parse_double, ctx);
+    }
+    if (key == "engine.collision_horizon_s") {
+        return read_number(key, value, &p.engine.collision_horizon_s, parse_double, ctx);
+    }
+    if (key == "engine.collision_step_s") {
+        return read_number(key, value, &p.engine.collision_step_s, parse_double, ctx);
+    }
     if (key == "engine.preview_time_s") {
         return read_number(key, value, &p.engine.preview_time_s, parse_double, ctx);
     }
@@ -143,6 +158,33 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     }
     if (key == "engine.inflation_span") {
         return read_number(key, value, &p.engine.inflation_span, parse_double, ctx);
+    }
+    if (key == "engine.gate_align") {
+        return read_number(key, value, &p.engine.gate_align, parse_bool, ctx);
+    }
+    if (key == "engine.gate_trigger_dist") {
+        return read_number(key, value, &p.engine.gate_trigger_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_approach_dist") {
+        return read_number(key, value, &p.engine.gate_approach_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_exit_dist") {
+        return read_number(key, value, &p.engine.gate_exit_dist, parse_double, ctx);
+    }
+    if (key == "engine.gate_timeout_s") {
+        return read_number(key, value, &p.engine.gate_timeout_s, parse_double, ctx);
+    }
+    if (key == "engine.gate_max_lateral") {
+        return read_number(key, value, &p.engine.gate_max_lateral, parse_double, ctx);
+    }
+    if (key == "engine.safety_filter") {
+        return read_number(key, value, &p.engine.safety_filter, parse_bool, ctx);
+    }
+    if (key == "engine.safety_margin") {
+        return read_number(key, value, &p.engine.safety_margin, parse_double, ctx);
+    }
+    if (key == "engine.margin_prefer_gain") {
+        return read_number(key, value, &p.engine.margin_prefer_gain, parse_double, ctx);
     }
 
     if (key == "astar.cost_weight") {
@@ -201,6 +243,33 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "pursuit.align_heading_at_goal") {
         return read_number(key, value, &p.pursuit.align_heading_at_goal, parse_bool, ctx);
     }
+    if (key == "pursuit.differential_drive") {
+        return read_number(key, value, &p.pursuit.differential_drive, parse_bool, ctx);
+    }
+    if (key == "pursuit.stanley") {
+        return read_number(key, value, &p.pursuit.stanley, parse_bool, ctx);
+    }
+    if (key == "pursuit.rotate_to_heading") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading, parse_bool, ctx);
+    }
+    if (key == "pursuit.rotate_to_heading_min_angle") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading_min_angle, parse_double, ctx);
+    }
+    if (key == "pursuit.rotate_to_heading_omega") {
+        return read_number(key, value, &p.pursuit.rotate_to_heading_omega, parse_double, ctx);
+    }
+    if (key == "pursuit.cost_scaling_dist") {
+        return read_number(key, value, &p.pursuit.cost_scaling_dist, parse_double, ctx);
+    }
+    if (key == "pursuit.cost_scaling_min_ratio") {
+        return read_number(key, value, &p.pursuit.cost_scaling_min_ratio, parse_double, ctx);
+    }
+    if (key == "pursuit.stanley_gain") {
+        return read_number(key, value, &p.pursuit.stanley_gain, parse_double, ctx);
+    }
+    if (key == "pursuit.stanley_speed_floor") {
+        return read_number(key, value, &p.pursuit.stanley_speed_floor, parse_double, ctx);
+    }
     if (key == "pursuit.heading_gain") {
         return read_number(key, value, &p.pursuit.heading_gain, parse_double, ctx);
     }
@@ -257,8 +326,55 @@ bool validate_params(const NavParams& params, std::string* error) {
     if (params.engine.guard_floor_ratio > params.engine.guard_ratio_max) {
         return bad("engine.guard_floor_ratio 不能大于 guard_ratio_max（否则上限不起作用）");
     }
+    if (!(params.engine.footprint_half_width > 0.0)) {
+        return bad("engine.footprint_half_width 必须为正（实测半宽 0.2965）");
+    }
+    if (!(params.engine.footprint_margin >= 0.0)) {
+        return bad("engine.footprint_margin 不能为负（余量只加不减）");
+    }
+    if (params.engine.footprint_margin_strict < 0.0) {
+        return bad("engine.footprint_margin_strict 不能为负（0 = 关闭两段式余量）");
+    }
+    if (!(params.engine.margin_prefer_gain >= 0.0)) {
+        return bad("engine.margin_prefer_gain 不能为负（0 = 谁短选谁）");
+    }
+    if (!(params.engine.collision_horizon_s >= 0.0)) {
+        return bad("engine.collision_horizon_s 不能为负");
+    }
+    if (!(params.engine.collision_step_s > 0.0)) {
+        return bad("engine.collision_step_s 必须为正");
+    }
+    if (!(params.pursuit.rotate_to_heading_min_angle > 0.0 &&
+          params.pursuit.rotate_to_heading_min_angle < 3.14159265)) {
+        return bad("pursuit.rotate_to_heading_min_angle 必须落在 (0, π)");
+    }
+    if (!(params.pursuit.rotate_to_heading_omega > 0.0)) {
+        return bad("pursuit.rotate_to_heading_omega 必须为正");
+    }
+    if (!(params.pursuit.cost_scaling_dist >= 0.0)) {
+        return bad("pursuit.cost_scaling_dist 不能为负");
+    }
+    if (!(params.pursuit.cost_scaling_min_ratio > 0.0 &&
+          params.pursuit.cost_scaling_min_ratio <= 1.0)) {
+        return bad("pursuit.cost_scaling_min_ratio 必须落在 (0, 1]");
+    }
     if (!(params.engine.inflation_span >= 1.0)) {
         return bad("engine.inflation_span 必须 ≥ 1（外半径不能小于内切半径）");
+    }
+    if (!(params.engine.gate_trigger_dist > 0.0)) {
+        return bad("engine.gate_trigger_dist 必须为正");
+    }
+    if (!(params.engine.gate_approach_dist > 0.0)) {
+        return bad("engine.gate_approach_dist 必须为正（对准线放在洞口前多远）");
+    }
+    if (params.engine.gate_exit_dist < 0.0) {
+        return bad("engine.gate_exit_dist 不能为负");
+    }
+    if (!(params.engine.gate_timeout_s > 0.0)) {
+        return bad("engine.gate_timeout_s 必须为正");
+    }
+    if (!(params.engine.gate_max_lateral > 0.0)) {
+        return bad("engine.gate_max_lateral 必须为正");
     }
 
     if (!(params.astar.cost_weight > 0.0)) {

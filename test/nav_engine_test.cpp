@@ -93,6 +93,95 @@ DriveResult drive(diesel::nav::NavEngine* engine, const diesel::nav::CostmapView
 }
 
 /// 走一条直线，必须真的到终点。
+/// 区域表里的隧道不能被「方壳预演」判死（2026-12-08 回归）。
+///
+/// 当天真 bug：`arc_free_factor` 与 `local_clearance` 读的是**原始图**，而区域表只作用在
+/// 派生图 `safe_`/`guard_` 上。于是隧道那一段在原始图里仍是实心黑墙——车一进洞口就被判
+/// 「前方压墙」，逐帧先退再跟，重规划三次耗尽（真图上表现为 x≈2.95 原地罚站约 10 秒）。
+///
+/// 这里造一堵整墙 + 一条只由区域表开出来的隧道：车必须穿过去。
+/// 谁把预演改回读原始图，这条会立刻红。
+void test_tunnel_region_is_not_dead() {
+    diesel::nav::Costmap map = make_open_map();
+    // 竖墙：x ∈ [2.00, 2.60]，整列致死
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    // 隧道：y ∈ [2.15, 2.95]，靠区域表 force_open 打开
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    const DriveResult r = drive(&engine, map, diesel::nav::Pose2{0.50, 2.55, 0.0},
+                                diesel::nav::Pose2{3.50, 2.55, 0.0});
+    check(r.status == diesel::nav::NavStatus::kReached,
+          "engine: 走区域表开出来的隧道能到（预演不能用原始图判死）");
+    check(r.final_distance <= 0.15, "engine: 穿隧道后终点误差在容差内");
+}
+
+/// 窄区接管：同一条隧道，打开 gate_align 后必须真的接管，并整车穿过去。
+void test_gate_align_takes_over_tunnel() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.50, 2.55, 0.0};
+    goal.xy_tolerance = 0.20;
+    // 起点故意横向偏 0.15 m：接管后要先拉到轴线上。
+    diesel::nav::Pose2 pose{0.50, 2.70, 0.0};
+    check(engine.set_goal(map, goal, pose) == diesel::nav::NavError::kNone, "gate: set_goal ok");
+
+    bool took_over = false;
+    bool arrived = false;
+    int steps = 0;
+    for (int i = 0; i < 4000; ++i) {
+        steps = i;
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        if (engine.gate_active()) {
+            took_over = true;
+        }
+        if (engine.status() == diesel::nav::NavStatus::kFailed) {
+            break;
+        }
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+        if (engine.status() == diesel::nav::NavStatus::kReached) {
+            arrived = true;
+            break;
+        }
+    }
+    check(took_over, "gate: 接近隧道时应接管");
+    check(arrived, "gate: 接管后仍应到达");
+    if (!arrived) {
+        std::printf("DEBUG gate: pos=(%.3f,%.3f,%.3f) status=%d err=%d steps=%d\n", pose.x, pose.y,
+                    pose.yaw, static_cast<int>(engine.status()),
+                    static_cast<int>(engine.last_error()), steps);
+    }
+}
+
 void test_reaches_goal() {
     const diesel::nav::Costmap map = make_open_map();
     diesel::nav::NavEngine engine;
@@ -215,6 +304,9 @@ void test_gap_passage_keeps_clearance() {
 
     diesel::nav::Pose2 pose{0.5, 0.5, 0.0};
     int hits = 0;
+    // 方壳压墙帧：车心离墙 3 cm 以内时中心判定看不见，但 593 mm 的车壳已经蹭上了。
+    // 输出安全阀（`engine.safety_filter`）就是为了把这一类压到 0。
+    int hull_hits = 0;
     double min_clear = 1e9;
     for (int step = 0; step < 4000; ++step) {
         diesel::nav::VelocityCommand command{};
@@ -226,6 +318,28 @@ void test_gap_passage_keeps_clearance() {
         const int iy = static_cast<int>(std::floor(pose.y / kRes));
         if (map.cost_at(ix, iy) == diesel::nav::kCostLethal) {
             ++hits;
+        }
+        {
+            // 半宽用实测车体（593 mm / 2），不带余量：只判"真压上"。
+            const double half = 0.2965;
+            const double cy = std::cos(pose.yaw);
+            const double sy = std::sin(pose.yaw);
+            for (int gy = 0; gy < kH; ++gy) {
+                for (int gx = 0; gx < kW; ++gx) {
+                    if (map.cost_at(gx, gy) != diesel::nav::kCostLethal) {
+                        continue;
+                    }
+                    const double wx = 0.025 + kRes * gx;
+                    const double wy = 0.025 + kRes * gy;
+                    const double ddx = wx - pose.x;
+                    const double ddy = wy - pose.y;
+                    const double lx = cy * ddx + sy * ddy;
+                    const double ly = -sy * ddx + cy * ddy;
+                    if (std::fabs(lx) <= half && std::fabs(ly) <= half) {
+                        ++hull_hits;
+                    }
+                }
+            }
         }
         for (int dy = -8; dy <= 8; ++dy) {
             for (int dx = -8; dx <= 8; ++dx) {
@@ -242,6 +356,7 @@ void test_gap_passage_keeps_clearance() {
     }
     check(engine.status() == diesel::nav::NavStatus::kReached, "gap: reaches through the gap");
     check(hits == 0, "gap: never steps onto a lethal cell");
+    check(hull_hits == 0, "gap: the 593 mm hull never clips a wall");
     // 护栏半径是自适应的：正常 0.6×半径（0.15 m），车已经贴得比这更近时会退，
     // 但地板是 0.4×半径（0.10 m）。所以这里断言"不低于 0.4×半径"。
     check(min_clear >= 0.095, "gap: keeps a floor of 0.4 x robot radius");
@@ -377,6 +492,183 @@ void test_nonzero_origin_alignment() {
     check(crossings == 0, "origin: path never crosses a wall on a shifted map");
 }
 
+/// 沿指令弧看**车身方块**：撞墙前要提前停，而不是贴上去。
+///
+/// 旧的检查只把指令投影 0.15 s（0.9 m/s 下 0.13 m）、只看一个点、只按圆盘护栏；
+/// 现在推演 0.6 s（约 0.54 m）并按 593 方壳的 9 个点判。差别就是"提前 0.4 m 收脚"。
+void test_arc_collision_stops_before_wall() {
+    diesel::nav::Costmap map = make_open_map();
+    const int wall_ix = static_cast<int>(2.00 / kRes);
+    for (int iy = 0; iy < kH; ++iy) {
+        map.set_cost(wall_ix, iy, diesel::nav::kCostLethal);
+        map.set_cost(wall_ix + 1, iy, diesel::nav::kCostLethal);
+    }
+
+    diesel::nav::NavEngine engine;
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{1.00, 1.50, 0.0});
+    path.push_back(diesel::nav::Pose2{3.50, 1.50, 0.0}); // 这条线是故意穿墙的
+    engine.set_external_path(path);
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double half = engine.options().robot_radius;
+    const double touch_x = 2.00 - half; // 车身前缘碰到墙的位置
+    for (int i = 0; i < 400; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * std::cos(pose.yaw) * kDt;
+        pose.y += cmd.vx * std::sin(pose.yaw) * kDt;
+        pose.yaw += cmd.omega * kDt;
+        if (pose.x > touch_x) {
+            break;
+        }
+    }
+    check(pose.x < touch_x, "arc: stops before the footprint touches the wall");
+    check(pose.x > 1.20, "arc: actually approached the wall (not frozen at start)");
+}
+
+/// 从洞口**同侧**进出不能触发接管（2026-12-11 review P1）。
+///
+/// 原来的判据是「段的端点落在区域内就算横穿」，于是折返、贴着洞口绕圈都会接管，
+/// 车被带过另一端再也回不来（对方实测 35 s 内接管 10 次仍未到达）。
+/// 现在要求「从一侧竖边进、再从另一侧竖边出」。
+void test_gate_ignores_same_side_excursion() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    // 外部给一条「进洞口又原路退回来」的线：进的是左边、出的还是左边。
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{1.20, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{2.30, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{1.20, 2.55, 0.0});
+    path.push_back(diesel::nav::Pose2{0.60, 2.55, 0.0});
+    engine.set_external_path(path);
+
+    diesel::nav::Pose2 pose{1.20, 2.55, 0.0};
+    for (int i = 0; i < 60; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+    }
+    check(engine.gate_start_count() == 0, "gate: 同侧进出不应触发接管");
+}
+
+/// 规划之后地图同尺寸更新（动态障碍就这么进来），安全阀必须看到新图（2026-12-11 review P0）。
+///
+/// 原来的重建条件只比宽高：宽高没变就沿用旧 `safe_`，于是对新增障碍视而不见
+/// ——对方实测车身与障碍重叠 7 帧。
+void test_guard_sees_same_size_map_update() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "guard: plan ok");
+
+    // 同一尺寸的新图：在车前方 0.5 m 处横一堵墙（初始化会推进版本戳）。
+    diesel::nav::Costmap updated;
+    std::string error;
+    check(updated.init(kW, kH, kRes, diesel::nav::Vec2{0.0, 0.0}, &error), "guard: init");
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 0; ix < kW; ++ix) {
+            updated.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 42; ++ix) {
+            updated.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    check(updated.stamp_ns() != map.stamp_ns(), "guard: 两张图版本戳不同");
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double wall_x = 0.025 + 0.05 * 38.0; // 墙的第一列中心
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(updated, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+    }
+    // 半宽 0.2965：车身前缘最多到 x=1.00+... 总之不能越过墙的第一列。
+    check(pose.x < wall_x - 0.15, "guard: 新图里的障碍把人挡住了（没有沿用旧图）");
+}
+
+/// 斜航向起步不该把窄区排除掉（2026-12-11 review P1）。
+///
+/// 整条路径按「起始航向」判方壳时，45° 起步的方壳包围盒是 0.838 m，比 0.74 m 的洞还宽，
+/// 规划于是直接绕行；同一批位姿在 0° 起步时能直穿。修法是「本来就该穿洞但没穿」时
+/// 再按边方向规划一次，取那条穿洞的路（窄区接管会在洞口前把车摆正）。
+void test_oblique_start_still_takes_tunnel() {
+    diesel::nav::Costmap map = make_open_map();
+    // 墙 x∈[2.0, 2.6]、y∈[0, 2.0] 整片致死，靠区域表在 y∈[0.4, 1.14] 开一个 0.74 m 的洞。
+    for (int ix = 40; ix <= 51; ++ix) {
+        for (int iy = 0; iy <= 39; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 0.40;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 1.14;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.options().footprint_half_width = 0.2965; // 打开方壳校验（默认是关的）
+    engine.options().footprint_margin = 0.03;
+    engine.options().footprint_margin_strict = 0.05;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 0.77, 0.0};
+    // 45° 起步：方壳包围盒 0.838 m，按起始航向判就过不去 0.74 m 的洞。
+    check(
+        engine.set_goal(map, goal, diesel::nav::Pose2{0.60, 0.77, 3.14159265358979323846 / 4.0}) ==
+            diesel::nav::NavError::kNone,
+        "oblique: plan ok");
+    check(engine.gate_oblique_retry_count() > 0, "oblique: 触发了按边方向的重规划");
+
+    // 判「穿洞」要按线段看：视线捷径之后整条路可能只有两个点，洞里没有顶点。
+    bool through = false;
+    const diesel::nav::Path& path = engine.path();
+    for (size_t i = 1; i < path.size(); ++i) {
+        const auto& a = path[i - 1];
+        const auto& b = path[i];
+        if (std::min(a.y, b.y) < tunnel.y0 - 0.05 || std::max(a.y, b.y) > tunnel.y1 + 0.05) {
+            continue;
+        }
+        if ((a.x < tunnel.x0 && b.x > tunnel.x1) || (a.x > tunnel.x1 && b.x < tunnel.x0)) {
+            through = true;
+        }
+    }
+    if (!through) {
+        std::printf("DEBUG oblique: pts=%zu retries=%d\n", path.size(),
+                    engine.gate_oblique_retry_count());
+        for (const auto& p : path) {
+            std::printf("  (%.3f, %.3f)\n", p.x, p.y);
+        }
+    }
+    check(through, "oblique: 路径从洞里穿过去了（没有绕行）");
+}
+
 } // namespace
 
 int main() {
@@ -390,6 +682,12 @@ int main() {
     test_reset_keeps_params();
     test_rejects_invalid_input();
     test_nonzero_origin_alignment();
+    test_arc_collision_stops_before_wall();
+    test_tunnel_region_is_not_dead();
+    test_gate_align_takes_over_tunnel();
+    test_gate_ignores_same_side_excursion();
+    test_guard_sees_same_size_map_update();
+    test_oblique_start_still_takes_tunnel();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

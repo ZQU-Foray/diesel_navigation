@@ -40,6 +40,7 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
 
 #include "diesel/nav/costmap.hpp"
@@ -56,6 +57,7 @@ class NavNode : public rclcpp::Node {
         params_file_ = declare_parameter<std::string>("params_file", "");
         robot_file_ = declare_parameter<std::string>("robot_file", "");
         regions_file_ = declare_parameter<std::string>("regions_file", "");
+        path_topic_ = declare_parameter<std::string>("path_topic", "");
         const double rate = declare_parameter<double>("control_rate", 20.0);
 
         // 参数：命令行给了 YAML 就以文件为准，否则用编译期默认值。
@@ -87,6 +89,17 @@ class NavNode : public rclcpp::Node {
                     loaded.pursuit.max_linear);
 
         cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
+
+        // 外部路径模式（2026-12-02）：有 path_topic 就不自己规划，只跟别人的线。
+        if (!path_topic_.empty()) {
+            const auto path_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+            path_sub_ = create_subscription<nav_msgs::msg::Path>(
+                path_topic_, path_qos,
+                [this](nav_msgs::msg::Path::SharedPtr msg) { on_external_path(*msg); });
+            external_mode_ = true;
+            RCLCPP_INFO(get_logger(), "外部路径模式：订阅 %s（本节点不自己规划）",
+                        path_topic_.c_str());
+        }
 
         // 地图用 transient_local：晚启动的节点也能拿到上一张。
         const auto map_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
@@ -128,7 +141,7 @@ class NavNode : public rclcpp::Node {
         has_map_ = true;
         RCLCPP_INFO(get_logger(), "地图就绪：%d x %d，%.3f m/格", map_.width(), map_.height(),
                     map_.resolution());
-        if (has_goal_ && has_pose_) {
+        if (!external_mode_ && has_goal_ && has_pose_) {
             replan();
         }
     }
@@ -143,7 +156,30 @@ class NavNode : public rclcpp::Node {
         has_pose_ = true;
     }
 
+    void on_external_path(const nav_msgs::msg::Path& msg) {
+        if (engine_ == nullptr || msg.poses.size() < 2) {
+            return;
+        }
+        diesel::nav::Path path;
+        path.reserve(msg.poses.size());
+        for (const auto& stamped : msg.poses) {
+            const auto& p = stamped.pose.position;
+            const auto& q = stamped.pose.orientation;
+            const double yaw =
+                std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+            path.push_back(diesel::nav::Pose2{p.x, p.y, yaw});
+        }
+        engine_->set_external_path(path);
+        has_goal_ = true; // 外部路径也算有目标，否则定时器不会发指令
+        RCLCPP_INFO(get_logger(), "收到外部路径：%zu 个点 → %.2f, %.2f", path.size(), path.back().x,
+                    path.back().y);
+    }
+
     void on_goal(const geometry_msgs::msg::PoseStamped& msg) {
+        if (external_mode_) {
+            RCLCPP_WARN(get_logger(), "外部路径模式下忽略 /goal_pose");
+            return;
+        }
         goal_.pose.x = msg.pose.position.x;
         goal_.pose.y = msg.pose.position.y;
         goal_.pose.yaw = std::atan2(2.0 * (msg.pose.orientation.w * msg.pose.orientation.z +
@@ -172,10 +208,25 @@ class NavNode : public rclcpp::Node {
     }
 
     void on_timer() {
+        // 实际周期必须量出来，不能写死 `kPeriod`：规划一次要 0.3–0.8 s，节点实测 200 ms
+        // 才发一次（≈5 Hz），而引擎按 50 ms 推进——安全阀只检查了指令前 50 ms 的运动，
+        // 后面 150 ms 完全没检查，隔离回放里 4 条路有 2 条因此压上墙
+        // （2026-12-11 review P1）。
+        const auto now = std::chrono::steady_clock::now();
+        double dt = kPeriod;
+        if (has_last_tick_) {
+            const double measured = std::chrono::duration<double>(now - last_tick_).count();
+            // 上限 0.5 s：再长说明这一拍被规划或别的东西卡住了，按 0.5 处理，
+            // 免得一次「跳跃式」预演把很远的地方也算进来；下限 10 ms 防抖。
+            dt = std::clamp(measured, 0.01, 0.50);
+        }
+        last_tick_ = now;
+        has_last_tick_ = true;
+
         geometry_msgs::msg::Twist cmd{}; // 默认零速
         if (engine_ != nullptr && has_map_ && has_pose_ && has_goal_) {
             VelocityCommand command{};
-            const NavError error = engine_->step(map_, pose_, kPeriod, &command);
+            const NavError error = engine_->step(map_, pose_, dt, &command);
             cmd.linear.x = command.vx;
             cmd.linear.y = command.vy;
             cmd.angular.z = command.omega;
@@ -190,14 +241,29 @@ class NavNode : public rclcpp::Node {
                 cmd = geometry_msgs::msg::Twist{};
             }
         }
+
+        // 诊断：每秒一行。卡住时靠这三个数分开"引擎判压墙"和"控制器不给前进"。
+        static int dbg = 0;
+        if (++dbg % 20 == 0) {
+            RCLCPP_INFO(get_logger(),
+                        "dbg (%.2f, %.2f, %+5.0f°)  cmd(v %+.3f w %+.2f)  弧比例 %.2f", pose_.x,
+                        pose_.y, pose_.yaw * 57.29578, cmd.linear.x, cmd.angular.z,
+                        engine_->last_arc_factor());
+        }
         cmd_pub_->publish(cmd);
     }
 
-    static constexpr double kPeriod = 0.05; ///< 与 control_rate 默认值一致（20 Hz）
+    static constexpr double kPeriod = 0.05; ///< `control_rate` 的标称周期；实际 dt 以实测为准
+
+    /// 上一拍的时间戳：`step()` 的 dt 用它算，不再假设定时器准。
+    std::chrono::steady_clock::time_point last_tick_{};
+    bool has_last_tick_{false};
 
     std::string params_file_;
     std::string robot_file_;
     std::string regions_file_;
+    std::string path_topic_;
+    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     std::unique_ptr<NavEngine> engine_;
     Costmap map_;
     NavGoal goal_;
@@ -205,6 +271,7 @@ class NavNode : public rclcpp::Node {
     bool has_map_{false};
     bool has_pose_{false};
     bool has_goal_{false};
+    bool external_mode_{false};
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
     rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;

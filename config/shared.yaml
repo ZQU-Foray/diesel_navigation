@@ -40,6 +40,41 @@ engine.guard_ratio_max: 0.6
 # 要重新放开贴墙能力，把它调小（比如 0.4），但要知道那对应 0.128 m，小于半宽。
 engine.guard_floor_ratio: 0.6
 
+# ---- 窄区接管（2026-12-10）----
+# 路径要穿隧道时，在洞口前把控制权交给 GateAlign：先在对准线上摆正，再沿轴直进。
+# 关掉 = 旧行为（普通 A* + 纯追踪）；2027 哨兵在 rmul_2027.yaml 里打开。
+engine.gate_align: false
+# 离对准线多近开始接管（米）。
+engine.gate_trigger_dist: 0.80
+# 对准线放在洞口前多远（米）。0.65 m：1 m/s 刹停约 0.2 m，再留摆正余量。
+engine.gate_approach_dist: 0.65
+# 出洞目标放在出口后多远（米）：要整车过线，也要给出口后的转弯留出空间。
+# 0.6 m 时实测：刚过出口就交回普通控制，车在出口侧墙角把方壳蹭上去（4 个任务卡 8 s）。
+engine.gate_exit_dist: 1.00
+# 接管最长持续（秒）：超时交回普通控制，避免在洞口卡死后无法重规划。
+engine.gate_timeout_s: 8.0
+# 允许接管的初始横向偏离（米）；更大说明还没走到洞口正面。
+engine.gate_max_lateral: 0.60
+
+# ---- 输出端硬安全阀（2026-12-10）----
+# 指令出手前按本周期 dt 再扫一遍方壳（1 cm 一步），这一周期真会压上墙就按能走的比例削掉。
+# 与 engine.collision_horizon_s 的分工：那个看 0.6 s 防"撞"，这个看 1 帧防"蹭"。
+# 关掉 = 旧行为，用于 A/B。
+engine.safety_filter: true
+# 安全阀要求的方壳余量（米）：这是"擦"与"撞"的分界。
+# 0 = 只判「格心进方壳」，挡不住压测口径的蹭墙（致死格 5 cm 宽，格心还在方壳外 2 cm 时
+# 方壳周长已经进格了）。2026-12-10 实测（318 组）：余量 0 时压墙帧 53 → 61，等于没修。
+# 3 cm = 半个致死格（2.5 cm）+ 1 cm 采样余量，与规划余量同源。
+# 车已经贴得比这更近时，安全阀按「当前能保持的那一档」退让，不会原地罚站。
+engine.safety_margin: 0.03
+
+# ---- 两段式余量的兜底条件（2026-12-10 晚修）----
+# 宽档（footprint_margin_strict）**能找到路**也要算一遍窄档：两档都规划，
+# 窄档比宽档短超过这个米数才选窄档；差得不多仍选宽档（多留余量）。
+# 原来只判「宽档规划失败」，于是宽档绕全场也不退让：仿真里起点差 2 cm，
+# 同一条 0.74 m 的洞从「10 点直穿」变成「85 点绕行」，绕行途中磨墙 14 s 失败。
+engine.margin_prefer_gain: 0.5
+
 # ---- 全局规划（A*）----
 # 膨胀代价折算成行走代价的权重：代价 252 的格子视为 1+weight 倍。
 astar.cost_weight: 3.0
@@ -80,6 +115,30 @@ pursuit.curvature_forward_dist: 0.7
 pursuit.stop_tolerance: 0.15
 # 到点后要不要把车头对到路径末端朝向（全向底盘默认 false）。
 pursuit.align_heading_at_goal: false
+# 底盘是不是差速（非全向）。差速车没有横向自由度：打开后控制器把横向分量折成转向，
+# 前向按 cos(航向差) 打折，`vy` 恒为 0。默认 false（历史实测数字全是全向口径）。
+# 哨兵按实车是差速的，在 rmul_2027.yaml 里打开。
+pursuit.differential_drive: false
+# Stanley 控制器（2026-12-02）：打开后不用纯追踪，改为显式修正航向 + 横向偏差。
+# 纯追踪在拐角会切内圈 0.2~0.5 m；Stanley 的横向项会主动把车拽回线上。
+pursuit.stanley: false
+pursuit.stanley_gain: 0.8
+pursuit.stanley_speed_floor: 0.30
 pursuit.heading_gain: 2.0
 pursuit.max_omega: 2.0
 pursuit.heading_tolerance: 0.05
+
+# —— 照 nav2 RPP 搬过来的两个行为（2026-12-02）——
+# 起步先原地转向：车头离路径方向差得多时只转不走，转进阈值再出发。
+# 差速车一边转一边往前蹭会蹭出大弧（实测掉头那次偏出 0.67 m）。
+pursuit.rotate_to_heading: false
+pursuit.rotate_to_heading_min_angle: 0.785
+pursuit.rotate_to_heading_omega: 1.2
+# 贴墙降速：车身净空小于该距离时线性降速，最低降到 min_ratio 倍。
+# 窄缝里全速走，任何一点跟踪误差都会变成碰撞。
+pursuit.cost_scaling_dist: 0.60
+pursuit.cost_scaling_min_ratio: 0.35
+# 沿指令弧做车身方块碰撞预演（照 nav2 RPP 的 use_collision_detection）：
+# 0.6 s 能提前看见约 0.54 m；撞了按 1 / 0.75 / 0.5 / 0.25 / 0 逐级降速。
+engine.collision_horizon_s: 0.6
+engine.collision_step_s: 0.1
