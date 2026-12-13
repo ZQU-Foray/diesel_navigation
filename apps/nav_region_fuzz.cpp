@@ -388,11 +388,17 @@ int main(int argc, char** argv) {
                     if (before.x <= x_hi && pose.x > x_hi) {
                         tunnel_state[ri] = 3;
                         exited_far = true;
+                    } else if (before.x >= x_lo && pose.x < x_lo) {
+                        // 原路退出来了：清掉进洞状态，否则「西侧探入→退出→绕到东侧探入→退出」
+                        // 会被算成一次横穿（2026-12-12 review P2）。
+                        tunnel_state[ri] = 0;
                     }
                 } else if (tunnel_state[ri] == 2) {
                     if (before.x >= x_lo && pose.x < x_lo) {
                         tunnel_state[ri] = 3;
                         exited_far = true;
+                    } else if (before.x <= x_hi && pose.x > x_hi) {
+                        tunnel_state[ri] = 0;
                     }
                 }
             }
