@@ -95,6 +95,7 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
     base_costs_.clear();
     has_base_ = false;
     stamp_ns_ = now_ns();
+    ++content_version_;
     return true;
 }
 
@@ -133,11 +134,13 @@ bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error
     }
     save_base();
     stamp_ns_ = now_ns(); // 校验全部通过、数据也写完了，才推进版本号
+    ++content_version_;
     return true;
 }
 
 void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
     stamp_ns_ = now_ns();
+    ++content_version_;
     if (polygon.size() < 3) {
         return;
     }
@@ -219,6 +222,7 @@ void Costmap::save_base() {
 
 void Costmap::inflate(double inscribed_radius, double inflation_radius, double cost_scaling) {
     stamp_ns_ = now_ns();
+    ++content_version_;
     if (width_ <= 0 || height_ <= 0 || inflation_radius <= 0.0) {
         return;
     }
@@ -310,6 +314,7 @@ void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
 
 void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
     stamp_ns_ = now_ns();
+    ++content_version_;
     if (obstacles.empty()) {
         return;
     }
@@ -388,6 +393,7 @@ void Costmap::force_cost(int ix, int iy, uint8_t cost) {
     if (has_base_ && base_costs_.size() == costs_.size()) {
         base_costs_[index] = cost;
     }
+    ++content_version_;
 }
 
 void Costmap::set_cost(int ix, int iy, uint8_t cost) {
@@ -397,6 +403,7 @@ void Costmap::set_cost(int ix, int iy, uint8_t cost) {
     restore_base();
     costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)] = cost;
     save_base();
+    ++content_version_;
 }
 
 bool Costmap::world_to_grid(const Vec2& world, int* ix, int* iy) const {

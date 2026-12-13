@@ -80,6 +80,10 @@ class Costmap : public CostmapView {
     int64_t stamp_ns() const override {
         return stamp_ns_;
     }
+    /// 内容版本号：任何一次写入（含就地 `set_cost` / `force_cost`）都会 +1。
+    uint64_t content_version() const override {
+        return content_version_;
+    }
     const uint8_t* data() const override {
         return costs_.empty() ? nullptr : costs_.data();
     }
@@ -119,6 +123,8 @@ class Costmap : public CostmapView {
     bool has_base_{false};
     /// 最近一次写入层的时间（纳秒），作为代价图版本。
     int64_t stamp_ns_{0};
+    /// 内容版本号：每次写入 +1（含就地写格）。派生图靠它判断"内容变了没有"。
+    uint64_t content_version_{0};
     /// 动态障碍的最长存活时间（纳秒），0 表示不过期。
     int64_t obstacle_timeout_ns_{500000000};
 };

@@ -70,6 +70,16 @@ class CostmapView {
     /// 返回 0 表示"实现不提供版本信息"，调用方应按"无法判断"处理。
     virtual int64_t stamp_ns() const = 0;
 
+    /// **内容版本号**：只要图的内容变过（哪怕宽高没变、时间戳没动）就会变。
+    ///
+    /// 为什么不能只看 `stamp_ns()`：就地 `set_cost()` 写墙时时间戳不变，
+    /// 派生图（安全图）会继续用旧内容——2026-12-12 review 实测「规划后用
+    /// `set_cost()` 原地加一堵墙，车心照样开过 x=3.267 m」。
+    /// 默认退回 `stamp_ns()`，实现不提供时调用方按"可能变了"处理即可。
+    virtual uint64_t content_version() const {
+        return static_cast<uint64_t>(stamp_ns());
+    }
+
     /// 取代价；越界返回 `kCostUnknown`。
     virtual uint8_t cost_at(int ix, int iy) const = 0;
 

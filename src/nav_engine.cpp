@@ -716,7 +716,7 @@ void NavEngine::reset() {
     safety_clamps_ = 0;
     margin_downgrades_ = 0;
     gate_oblique_retries_ = 0;
-    safe_stamp_ = -1;
+    safe_version_ = 0;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -809,7 +809,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     const double plan_inflate = use_footprint ? 0.0 : options_.robot_radius;
 
     build_safe_map(map, plan_inflate);
-    safe_stamp_ = map.stamp_ns();
+    safe_version_ = map.content_version();
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     // 规划与执行用同一把尺子：方壳半宽 + 当前生效的余量。
     // 两段式：先按较大的 `footprint_margin_strict` 找路（离凸角远一点），
@@ -833,10 +833,11 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     };
     // 斜航向兜底：整条路径按「起始航向」判方壳时，斜着起步会把 1 m 长、0.74 m 宽的洞直接排除，
     // 于是绕行（2026-12-11 review P1：45° 起步 0/3 穿洞，同一起终点 0° 起步可直穿）。
-    // 修法：**本来就该穿洞、但选出来的路没穿**时，再按「边方向」规划一次（`footprint_yaw = -1`）；
+    // 修法：**本来就该穿洞、但选出来的路没穿**（或者压根没规划出路径）时，再按「边方向」规划一次；
     // 那条路的方壳按行进方向判，窄区接管会在洞口前把车摆正，所以能执行。
     auto finish = [&](NavError err, Path* path) {
-        if (err != NavError::kNone || !options_.gate_align || !use_footprint) {
+        // 只在「隧道是这条任务的必经之路」时才多算一次。
+        if (!options_.gate_align || !use_footprint) {
             return err;
         }
         bool needed = false;
@@ -846,36 +847,30 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
         if (!needed) {
             return err;
         }
-        for (const RectRegion& region : preferred_regions_) {
-            if (find_crossing(*path, region).found) {
-                return err; // 已经穿洞了，不用重算
+        if (err == NavError::kNone) {
+            for (const RectRegion& region : preferred_regions_) {
+                if (find_crossing(*path, region).found) {
+                    return err; // 已经穿洞了，不用重算
+                }
             }
         }
-        planner_.set_footprint_yaw(-1.0);
+        planner_.set_footprint_auto_yaw(true);
         Path rotated;
         const NavError rotated_err = attempt(active_footprint_margin_, &rotated);
         planner_.set_footprint_yaw(pose.yaw);
-        if (rotated_err == NavError::kNone) {
-            // 只有**不比绕行更长**才换成穿洞的路：否则会把一条本来就短的绕行
-            // 换成更长的洞内路线（1000 组实测平均耗时 4.74 → 4.92 s）。
-            double chosen_len = 0.0;
-            for (size_t i = 1; i < path->size(); ++i) {
-                chosen_len +=
-                    std::hypot((*path)[i].x - (*path)[i - 1].x, (*path)[i].y - (*path)[i - 1].y);
+        if (rotated_err == NavError::kNone && rotated.size() >= 2) {
+            bool crosses = false;
+            for (const RectRegion& region : preferred_regions_) {
+                crosses = crosses || find_crossing(rotated, region).found;
             }
-            double rotated_len = 0.0;
-            for (size_t i = 1; i < rotated.size(); ++i) {
-                rotated_len +=
-                    std::hypot(rotated[i].x - rotated[i - 1].x, rotated[i].y - rotated[i - 1].y);
-            }
-            if (rotated_len <= chosen_len && rotated_len > 0.0) {
-                for (const RectRegion& region : preferred_regions_) {
-                    if (find_crossing(rotated, region).found) {
-                        ++gate_oblique_retries_;
-                        *path = rotated;
-                        return NavError::kNone;
-                    }
-                }
+            // 原来有路时，只有**不比绕行更长**才换：否则会把一条短的绕行换成更长的洞内路线
+            // （1000 组实测平均耗时 4.74 → 4.92 s）。原来没路（kNoPath）时没得比，直接用。
+            const bool shorter =
+                err != NavError::kNone || path_length(rotated) <= path_length(*path);
+            if (crosses && shorter) {
+                ++gate_oblique_retries_;
+                *path = rotated;
+                return NavError::kNone;
             }
         }
         return err;
@@ -918,7 +913,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
     build_safe_map(map, plan_inflate);
-    safe_stamp_ = map.stamp_ns();
+    safe_version_ = map.content_version();
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     error = attempt(base_margin, out);
@@ -1031,15 +1026,16 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // 1.2) 预演/净空要读 safe_：外部路径模式下 set_goal/replan 没跑过，这里补一次。
     //      保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
     //
-    //      重建条件必须看**版本戳**，不能只看宽高：规划之后往同尺寸的地图里加障碍
-    //      （动态障碍就是这么进来的），宽高不变、内容变了，沿用旧 `safe_` 等于对障碍视而不见
-    //      —— 2026-12-11 review 实测「规划后加同尺寸障碍，车身重叠 7 帧」。
-    const int64_t map_stamp = map.stamp_ns();
+    //      重建条件必须看**内容版本号**，不能只看宽高、也不能只看时间戳：
+    //      规划之后往同尺寸地图里加障碍（动态障碍、就地 set_cost）宽高不变、时间戳也可能不变，
+    //      沿用旧 `safe_` 等于对障碍视而不见——2026-12-11 / 12-12 两次 review 实测分别重叠 7 / 17
+    //      帧。
+    const uint64_t map_version = map.content_version();
     if (safe_.width() != map.width() || safe_.height() != map.height() ||
-        safe_stamp_ != map_stamp) {
+        safe_version_ != map_version) {
         const bool use_footprint = options_.footprint_half_width > 0.0;
         build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
-        safe_stamp_ = map_stamp;
+        safe_version_ = map_version;
     }
 
     // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。

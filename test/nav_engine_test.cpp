@@ -669,6 +669,115 @@ void test_oblique_start_still_takes_tunnel() {
     check(through, "oblique: 路径从洞里穿过去了（没有绕行）");
 }
 
+/// 就地 `set_cost()` 改图（时间戳不变）也必须被安全阀看到（2026-12-12 review P0）。
+///
+/// 上一版只比 `stamp_ns()`，而就地写格不推进时间戳：规划后原地加一堵墙，
+/// 安全阀继续用旧安全图，车心照样开过墙（对方实测走到 x=3.267 m 而墙在 x=1.90）。
+/// 现在比 `content_version()`——任何一次写入都会推进。
+void test_guard_sees_inplace_map_update() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "inplace: plan ok");
+    const uint64_t version_before = map.content_version();
+    const int64_t stamp_before = map.stamp_ns();
+
+    // **就地**加墙：不重新 init、不碰静止层，所以时间戳不变。
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 42; ++ix) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    check(map.stamp_ns() == stamp_before, "inplace: 时间戳确实没变（复现前提）");
+    check(map.content_version() != version_before, "inplace: 内容版本号变了");
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double wall_x = 0.025 + 0.05 * 38.0;
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+    }
+    check(pose.x < wall_x - 0.15, "inplace: 就地加的墙把人挡住了");
+}
+
+/// 负航向是**合法航向**，不能被当成「按边方向」的哨兵（2026-12-12 review P1）。
+///
+/// 老实现用 `footprint_yaw < 0` 表示自动，于是 -45° 起步会被静默当成自动航向。
+/// 现在用独立开关：固定 -45° 时方壳包围盒 0.838 m，过不去 0.74 m 的洞，必须绕行。
+void test_negative_yaw_is_honoured() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 51; ++ix) {
+        for (int iy = 0; iy <= 39; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 0.40;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 1.14;
+
+    diesel::nav::AstarParams params;
+    params.footprint_half_width = 0.2965;
+    params.footprint_yaw_auto = false;                    // 固定航向
+    params.footprint_yaw = -3.14159265358979323846 / 4.0; // -45°
+    diesel::nav::AstarPlanner planner{params};
+    diesel::nav::PlanningOptions options;
+    diesel::nav::Path direct;
+    const diesel::nav::NavError err =
+        planner.plan(map, diesel::nav::Pose2{0.60, 0.77, 0.0}, diesel::nav::Pose2{3.40, 0.77, 0.0},
+                     options, &direct);
+    bool crossed = false;
+    for (size_t i = 1; i < direct.size(); ++i) {
+        const auto& a = direct[i - 1];
+        const auto& b = direct[i];
+        if ((a.x < tunnel.x0 && b.x > tunnel.x1) || (a.x > tunnel.x1 && b.x < tunnel.x0)) {
+            crossed = true;
+        }
+    }
+    // -45° 方壳过不去 0.74 m 的洞：要么找不到路，要么绕行，总之不能从洞里直穿。
+    check(err != diesel::nav::NavError::kNone || !crossed, "-45° 被当成真航向来判（不是自动航向）");
+}
+
+/// 隧道是唯一通路时，斜航向兜底要能救回来（2026-12-12 review P1）。
+///
+/// 墙一直延伸到地图边缘，45° 起步按起始航向规划直接 kNoPath；只有按边方向重规划
+/// 才能找到穿洞路线。老实现只在**规划成功**时才做兜底，这种情况救不回来。
+void test_oblique_retry_when_only_path_is_tunnel() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 51; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 0.40;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 1.14;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.options().footprint_half_width = 0.2965;
+    engine.options().footprint_margin = 0.03;
+    engine.options().footprint_margin_strict = 0.05;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 0.77, 0.0};
+    const diesel::nav::NavError err =
+        engine.set_goal(map, goal, diesel::nav::Pose2{0.60, 0.77, 3.14159265358979323846 / 4.0});
+    check(err == diesel::nav::NavError::kNone, "oblique-only: 45° 起步也能规划出来");
+    check(engine.gate_oblique_retry_count() > 0, "oblique-only: 走了按边方向的兜底");
+}
+
 } // namespace
 
 int main() {
@@ -688,6 +797,9 @@ int main() {
     test_gate_ignores_same_side_excursion();
     test_guard_sees_same_size_map_update();
     test_oblique_start_still_takes_tunnel();
+    test_guard_sees_inplace_map_update();
+    test_negative_yaw_is_honoured();
+    test_oblique_retry_when_only_path_is_tunnel();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
