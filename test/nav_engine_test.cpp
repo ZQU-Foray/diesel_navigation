@@ -778,6 +778,114 @@ void test_oblique_retry_when_only_path_is_tunnel() {
     check(engine.gate_oblique_retry_count() > 0, "oblique-only: 走了按边方向的兜底");
 }
 
+/// 两张**不同**的图，写入次数一样，内容版本也必须不同（2026-12-13 review P0）。
+///
+/// 版本号低 32 位只是写入次数：两张 100×60 的图各写 6001 次会撞成同一个值，
+/// 引擎以为"地图没变"、沿用旧安全图，车会直接开过墙。
+void test_content_version_distinguishes_instances() {
+    diesel::nav::Costmap a;
+    diesel::nav::Costmap b;
+    std::string error;
+    check(a.init(40, 30, kRes, diesel::nav::Vec2{0.0, 0.0}, &error), "version: init a");
+    check(b.init(40, 30, kRes, diesel::nav::Vec2{0.0, 0.0}, &error), "version: init b");
+    // 两边写同样多次数，内容不同（b 在 x∈[1.4,1.6] 写一堵墙）。
+    for (int iy = 0; iy < 30; ++iy) {
+        for (int ix = 0; ix < 40; ++ix) {
+            a.set_cost(ix, iy, diesel::nav::kCostFree);
+            const bool wall = (ix >= 28 && ix <= 32);
+            b.set_cost(ix, iy, wall ? diesel::nav::kCostLethal : diesel::nav::kCostFree);
+        }
+    }
+    check(a.content_version() != b.content_version(), "version: 两张图的版本号必须不同");
+}
+
+/// 动态障碍传空集合后必须清掉（2026-12-13 review P1）。
+///
+/// `stamp_obstacles()` 原来在末尾 `save_base()`，把障碍烤进了基线，
+/// 之后传空集合直接 return，原位置的 255 永远清不掉。
+void test_obstacles_clear_on_empty_set() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.00, 1.50};
+    obstacle.radius = 0.30;
+    obstacle.stamp_ns = 0; // 0 = 不过期
+    map.stamp_obstacles(std::vector<diesel::nav::DynamicObstacle>{obstacle});
+    int ix = 0;
+    int iy = 0;
+    map.world_to_grid(diesel::nav::Vec2{2.00, 1.50}, &ix, &iy);
+    check(map.cost_at(ix, iy) == diesel::nav::kCostLethal, "obstacle: 障碍写进去了");
+    map.stamp_obstacles({});
+    check(map.cost_at(ix, iy) != diesel::nav::kCostLethal, "obstacle: 空集合后障碍被清掉");
+}
+
+/// 地图原点变了（宽高/分辨率不变）派生图必须重建（2026-12-13 review P0）。
+///
+/// 只比宽高和分辨率时，原点挪 0.5 m 派生图仍按旧原点解释世界坐标，
+/// world→grid 整体错位，车会直接压进墙里。
+void test_origin_change_rebuilds_derived_maps() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "origin: plan ok");
+
+    // 同样宽高/分辨率，原点挪到 (-0.5, 0)，墙放在世界系 x∈[1.4,1.6]。
+    diesel::nav::Costmap shifted;
+    std::string error;
+    check(shifted.init(kW, kH, kRes, diesel::nav::Vec2{-0.50, 0.0}, &error), "origin: init");
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 0; ix < kW; ++ix) {
+            shifted.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 41; ++ix) {
+            shifted.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    double worst_x = pose.x;
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(shifted, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        worst_x = std::max(worst_x, pose.x);
+    }
+    // shifted 图里 ix=38 → 世界 x = -0.5 + 38.5*0.05 = 1.425；车心越过 1.425-0.2965-0.03 就是压上。
+    check(worst_x < 1.10, "origin: 原点改变后安全图跟着重建，车没压进墙");
+}
+
+/// 未知区也要挡住车壳（2026-12-13 review P1）。
+///
+/// `footprint_blocked` 原来只判 `kCostLethal`，外部路径穿过未知区时车体直接压进去。
+void test_unknown_blocks_hull() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 32; ix <= 36; ++ix) { // x ≈ 1.625~1.825 的未知带
+            map.set_cost(ix, iy, diesel::nav::kCostUnknown);
+        }
+    }
+    diesel::nav::NavEngine engine;
+    diesel::nav::Path path;
+    path.push_back(diesel::nav::Pose2{0.80, 1.50, 0.0});
+    path.push_back(diesel::nav::Pose2{3.50, 1.50, 0.0});
+    engine.set_external_path(path);
+
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+    }
+    // 未知带左沿 x=1.625，车半宽 0.2965 → 车心不能越过 1.33。
+    check(pose.x < 1.33, "unknown: 车没有压进未知区");
+}
+
 } // namespace
 
 int main() {
@@ -800,6 +908,10 @@ int main() {
     test_guard_sees_inplace_map_update();
     test_negative_yaw_is_honoured();
     test_oblique_retry_when_only_path_is_tunnel();
+    test_content_version_distinguishes_instances();
+    test_obstacles_clear_on_empty_set();
+    test_origin_change_rebuilds_derived_maps();
+    test_unknown_blocks_hull();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

@@ -355,9 +355,14 @@ bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
 void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     std::string error;
     // 每次都从原图重建：动态障碍会变，缓存一份旧的比不做更危险。
+    // 原点也要比：宽高和分辨率不变、原点挪了 0.5 m 时，派生图若不重建，
+    // world→grid 的换算就整体错位（2026-12-13 review P0 实测重叠 26 帧）。
+    const Vec2 safe_origin = safe_.origin();
+    const Vec2 map_origin = map.origin();
     if (safe_.width() != map.width() || safe_.height() != map.height() ||
-        safe_.resolution() != map.resolution()) {
-        if (!safe_.init(map.width(), map.height(), map.resolution(), map.origin(), &error)) {
+        safe_.resolution() != map.resolution() || std::fabs(safe_origin.x - map_origin.x) > 1e-9 ||
+        std::fabs(safe_origin.y - map_origin.y) > 1e-9) {
+        if (!safe_.init(map.width(), map.height(), map.resolution(), map_origin, &error)) {
             return;
         }
     }
@@ -376,9 +381,13 @@ void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
 
 void NavEngine::build_guard_map(const CostmapView& map, double radius) {
     std::string error;
+    const Vec2 guard_origin = guard_.origin();
+    const Vec2 map_origin = map.origin();
     if (guard_.width() != map.width() || guard_.height() != map.height() ||
-        guard_.resolution() != map.resolution()) {
-        guard_.init(map.width(), map.height(), map.resolution(), map.origin(), &error);
+        guard_.resolution() != map.resolution() ||
+        std::fabs(guard_origin.x - map_origin.x) > 1e-9 ||
+        std::fabs(guard_origin.y - map_origin.y) > 1e-9) {
+        guard_.init(map.width(), map.height(), map.resolution(), map_origin, &error);
     }
     guard_.set_static_layer(map, &error);
     if (radius > 0.0) {
@@ -446,7 +455,9 @@ double NavEngine::local_clearance(const CostmapView& map, const Vec2& point) con
     double best = std::numeric_limits<double>::max();
     for (int dy = -span; dy <= span; ++dy) {
         for (int dx = -span; dx <= span; ++dx) {
-            if (map.cost_at(cx + dx, cy + dy) != kCostLethal) {
+            const uint8_t cost = map.cost_at(cx + dx, cy + dy);
+            // 致死/未知/保留值都算障碍：未知区不能走，净空也不该把它当空气。
+            if (cost != kCostLethal && cost != kCostUnknown && cost != kCostReserved) {
                 continue;
             }
             Vec2 lethal{};
@@ -489,7 +500,10 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose, dou
 
     for (int iy = iy0; iy <= iy1; ++iy) {
         for (int ix = ix0; ix <= ix1; ++ix) {
-            if (map.cost_at(ix, iy) != kCostLethal) {
+            const uint8_t cost = map.cost_at(ix, iy);
+            // 致死、**未知**、保留值都算挡住车壳。原来只判致死：
+            // 外部路径穿过未知区时车体会直接压进去（2026-12-13 review P1 实测重叠 7 帧）。
+            if (cost != kCostLethal && cost != kCostUnknown && cost != kCostReserved) {
                 continue;
             }
             // 格心（含半格容差）到车体系，再看在不在方壳里。

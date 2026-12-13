@@ -15,6 +15,7 @@
 #include "diesel/nav/costmap.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -29,6 +30,15 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+/// 实例号发号器：让两张不同的 `Costmap` 的 `content_version()` 永不相等。
+///
+/// 为什么需要：低 32 位只是写入次数，两张不同的图各写 6000 次会得到同一个值，
+/// 引擎据此以为"地图没变"，沿用旧安全图（2026-12-13 review P0 实测重 6 帧）。
+uint64_t next_instance_id() {
+    static std::atomic<uint64_t> counter{0};
+    return counter.fetch_add(1) + 1;
 }
 
 /// 膨胀层能写的最大代价：比"致死"低一档，避免把衰减路径当成硬障碍。
@@ -95,7 +105,10 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
     base_costs_.clear();
     has_base_ = false;
     stamp_ns_ = now_ns();
-    ++content_version_;
+    // 内容版本 = (实例号 << 32) | 写入次数。
+    // 低 32 位只管写入次数，两张**不同**的图各写 6000 次会撞成同一个值，
+    // 引擎据此会以为"地图没变"、沿用旧安全图（2026-12-13 review P0）。实例号把它们分开。
+    content_version_ = next_instance_id() << 32;
     return true;
 }
 
@@ -315,9 +328,12 @@ void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
 void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
     stamp_ns_ = now_ns();
     ++content_version_;
-    if (obstacles.empty()) {
+    if (width_ <= 0 || height_ <= 0) {
         return;
     }
+    // 动态层是**临时覆盖**，不是新基线：每次先回到"没有动态障碍"的那一层，再按本次列表重盖。
+    // 原来在末尾 `save_base()` 把障碍烤进了基线，于是之后 `stamp_obstacles({})`
+    // 直接 return，原位置的 255 永远清不掉（2026-12-13 review P1）。
     restore_base();
 
     // 过期障碍按"不存在"处理：人走了、影子还留在图上比没有更坏（审计 CM-3）。
@@ -332,8 +348,7 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
         fresh.push_back(obstacle);
     }
     if (fresh.empty()) {
-        save_base();
-        return;
+        return; // 已经回到干净层
     }
 
     // 每个障碍只扫自己的包围盒：全图 × 全障碍是 O(W·H·N)，
@@ -373,7 +388,7 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
             }
         }
     }
-    save_base();
+    // **不 save_base()**：障碍是临时层。存成基线后，后续传空集合也回不到干净状态。
 }
 
 uint8_t Costmap::cost_at(int ix, int iy) const {
