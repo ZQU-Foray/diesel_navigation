@@ -40,13 +40,21 @@ struct AstarParams {
     /// 上给出矛盾结论（2026-12-02 实测：规划说能走、执行说被挡）。
     /// 直接带朝向判，才能同时表达"轴对齐能进、斜穿被挡"。
     double footprint_half_width{0.0};
-    /// 方壳校验用的**固定航向**（弧度）；负值 = 按每条边的方向（旧行为）。
+    /// 方壳校验用的**固定航向**（弧度），只在 `footprint_yaw_auto == false` 时生效。
     ///
     /// 为什么需要：全向控制器平时**不转车头**（yaw 保持起步值），而按边方向判会给出
     /// 「车斜着摆才过得去」的路径；执行时车仍按原 yaw 走，方壳就卡在凸角上
     /// （2026-12-10：22 个任务卡在 (2.0,2.9)、距离柱角 0.43 m，正好是方壳对角）。
     /// `NavEngine` 每次规划前用当前位姿的 yaw 灌进来，让规划与执行同一把尺子。
-    double footprint_yaw{-1.0};
+    ///
+    /// @note 以前用「负值 = 自动」的哨兵，结果 **-45° 这种合法航向被当成自动**
+    ///       （2026-12-12 review P1），所以改成独立开关。
+    double footprint_yaw{0.0};
+    /// 方壳校验是否按**每条边的方向**取航向（旧行为）。
+    ///
+    /// 默认 true：单独用规划器时按边方向最保守；`NavEngine` 每次规划前会关掉它并灌 `pose.yaw`，
+    /// 只有「斜航向兜底」那一次才重新打开。
+    bool footprint_yaw_auto{true};
     /// 折线拐点的圆角半径（米）：纯追踪在尖角处会切内圈——593 方壳实测切进去 12 cm，
     /// 而方壳对角 0.419 m，一压就上柱角（2026-12-08，300 组随机任务的压墙点全在柱角）。
     /// 磨圆角之后控制器就没内圈可切了。0 = 不磨。
@@ -83,9 +91,15 @@ class AstarPlanner : public GlobalPlanner {
         params_.footprint_half_width = half_width > 0.0 ? half_width : 0.0;
     }
 
-    /// 运行期设置方壳校验的固定航向（负值 = 按边方向，恢复旧行为）。
+    /// 运行期设置方壳校验的固定航向（同时关掉「按边方向」）。任意弧度都合法，包括负值。
     void set_footprint_yaw(double yaw) {
         params_.footprint_yaw = yaw;
+        params_.footprint_yaw_auto = false;
+    }
+
+    /// 运行期切换「按每条边方向取航向」（旧行为）。
+    void set_footprint_auto_yaw(bool auto_yaw) {
+        params_.footprint_yaw_auto = auto_yaw;
     }
 
   private:
