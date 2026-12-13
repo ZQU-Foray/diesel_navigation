@@ -1158,7 +1158,12 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                     const double vx = (std::fabs(along) > 0.2) ? speed * along : -speed * 0.6;
                     *out = VelocityCommand{vx, 0.0, 0.0};
                 } else {
-                    *out = VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0};
+                    // `best_dir` 是**世界系**（用世界角度算的），而 `cmd_vel` 是车体系。
+                    // 原来直接写进 `out`：yaw 不是 0 时整条脱困方向被多转了一个 yaw。
+                    // 2026-12-13 review 实测就是这条：−69° 起步时「远离墙」转成「顶墙」，
+                    // 0/3 到达、侧墙接触 35 帧，而车体横滚/俯仰都 < 0.013°（不是翻倒）。
+                    *out =
+                        to_body(pose, VelocityCommand{best_dir.x * speed, best_dir.y * speed, 0.0});
                 }
                 // 脱困这一步也得过安全阀：它是"沿当前位姿挑方向"，没有弧预演。
                 safety_clamp(safe_, pose, dt, out);
