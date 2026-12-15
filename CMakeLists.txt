@@ -69,6 +69,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME nav_engine_test COMMAND nav_engine_test)
 
+# 固定回放：旧版墙角 −69° 起步（2026-12-13/14 review P2）。要读真地图/参数/区域表，
+# 所以把仓根目录编进去，不依赖测试的工作目录。
+add_executable(wall_corner_test test/wall_corner_test.cpp)
+target_link_libraries(wall_corner_test PRIVATE diesel_navigation)
+target_compile_definitions(wall_corner_test PRIVATE DIESEL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(wall_corner_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME wall_corner_test COMMAND wall_corner_test)
+
 # ---- 演示程序（不依赖 ROS）：把规划与跟踪串起来跑一遍 ----
 add_executable(nav_demo apps/nav_demo.cpp)
 target_link_libraries(nav_demo PRIVATE diesel_navigation)
