@@ -40,6 +40,12 @@ namespace nav {
 class Costmap : public CostmapView {
   public:
     Costmap() = default;
+    /// 复制出来的是一张新的图：**身份也新**，内容版本号不能和原件撞上
+    /// （2026-12-14 review P0：两张副本各写 300 次 → 版本相同 → 引擎沿用旧安全图）。
+    Costmap(const Costmap& other);
+    Costmap& operator=(const Costmap& other);
+    Costmap(Costmap&&) = default;
+    Costmap& operator=(Costmap&&) = default;
 
     /// 按栅格尺寸初始化。分辨率必须为正。
     bool init(int width, int height, double resolution, const Vec2& origin, std::string* error);
@@ -111,6 +117,12 @@ class Costmap : public CostmapView {
     void restore_base();
     /// 把当前数据记为新的"膨胀前"快照。
     void save_base();
+    /// 动态层是"临时覆盖"：`stamp_obstacles()` 每次都从这份**无动态障碍**的快照重盖，
+    /// 这样空集合能清掉障碍、又不会把已经算好的静态膨胀一起抹掉
+    /// （2026-12-14 review P1：`restore_base()` 回到的是膨胀前的图）。
+    /// 任何层写入之后这份快照就失效（那之后的图才是新的"干净底图"）。
+    std::vector<uint8_t> obstacle_free_costs_{};
+    bool has_obstacle_free_{false};
     double resolution_{0.05};
     Vec2 origin_{};
     int width_{0};

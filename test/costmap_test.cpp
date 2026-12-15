@@ -292,6 +292,82 @@ void test_bbox_clipping_keeps_edges() {
     check(costmap.cost_at(ix, iy) == diesel::nav::kCostLethal, "bbox: clipped polygon still marks");
 }
 
+/// 清空动态障碍不能把已经算好的静态膨胀一起擦掉（2026-12-14 review P1）。
+///
+/// 「写静态墙 → 膨胀 → stamp_obstacles({})」原来中招：`restore_base()` 回到的是**膨胀前**，
+/// 相邻两格从 255/75 掉回自由 1。
+void test_clear_obstacles_keeps_static_inflation() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "inflate-keep: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    m.set_cost(20, 30, diesel::nav::kCostLethal);
+    m.inflate(0.15, 0.40, 3.0);
+    const uint8_t wall = m.cost_at(20, 30);
+    const uint8_t near = m.cost_at(22, 30);
+    const uint8_t far = m.cost_at(25, 30);
+    check(wall == diesel::nav::kCostLethal, "inflate-keep: 墙格是致死");
+    check(near == diesel::nav::kCostLethal, "inflate-keep: 内切半径内也是致死（前提）");
+    check(far > 0 && far < diesel::nav::kCostLethal, "inflate-keep: 衰减带非零（前提）");
+
+    m.stamp_obstacles({});
+    check(m.cost_at(20, 30) == wall, "inflate-keep: 清空后墙格还在");
+    check(m.cost_at(22, 30) == near, "inflate-keep: 清空后膨胀带没被擦掉");
+    check(m.cost_at(25, 30) == far, "inflate-keep: 远端膨胀没变");
+
+    // 再有动态障碍时也不能把膨胀擦掉
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{3.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = 0;
+    m.stamp_obstacles({obstacle});
+    check(m.cost_at(22, 30) == near, "inflate-keep: 盖章时膨胀仍在");
+    m.stamp_obstacles({});
+    check(m.cost_at(22, 30) == near, "inflate-keep: 再清一次膨胀仍在");
+}
+
+/// 用 `force_cost()` 填出来的图，动态障碍也要能清掉（2026-12-14 review P1）。
+///
+/// 这种图 `base_costs_` 从来没建过，旧实现 `restore_base()` 是空操作，
+/// 障碍 A、移到 B、再清空后 A、B 两处都还是 255。
+void test_force_filled_map_clears_obstacles() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "force-fill: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.force_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    int ax = 0;
+    int ay = 0;
+    int bx = 0;
+    int by = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+    m.world_to_grid(diesel::nav::Vec2{3.025, 1.525}, &bx, &by);
+
+    diesel::nav::DynamicObstacle a;
+    a.center = diesel::nav::Vec2{2.025, 1.525};
+    a.radius = 0.1;
+    a.stamp_ns = 0;
+    diesel::nav::DynamicObstacle b;
+    b.center = diesel::nav::Vec2{3.025, 1.525};
+    b.radius = 0.1;
+    b.stamp_ns = 0;
+    m.stamp_obstacles({a});
+    check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "force-fill: A 写进去了");
+    m.stamp_obstacles({b});
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "force-fill: 换 B 后 A 被清掉");
+    check(m.cost_at(bx, by) == diesel::nav::kCostLethal, "force-fill: B 写进去了");
+    m.stamp_obstacles({});
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "force-fill: 清空后 A 是自由的");
+    check(m.cost_at(bx, by) != diesel::nav::kCostLethal, "force-fill: 清空后 B 是自由的");
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +382,8 @@ int main() {
     test_stale_obstacles_expire();
     test_narrow_polygon_is_rasterized();
     test_bbox_clipping_keeps_edges();
+    test_clear_obstacles_keeps_static_inflation();
+    test_force_filled_map_clears_obstacles();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

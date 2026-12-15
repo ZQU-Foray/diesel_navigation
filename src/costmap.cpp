@@ -109,7 +109,39 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
     // 低 32 位只管写入次数，两张**不同**的图各写 6000 次会撞成同一个值，
     // 引擎据此会以为"地图没变"、沿用旧安全图（2026-12-13 review P0）。实例号把它们分开。
     content_version_ = next_instance_id() << 32;
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
     return true;
+}
+
+Costmap::Costmap(const Costmap& other)
+    : obstacle_free_costs_(other.obstacle_free_costs_),
+      has_obstacle_free_(other.has_obstacle_free_), resolution_(other.resolution_),
+      origin_(other.origin_), width_(other.width_), height_(other.height_), costs_(other.costs_),
+      base_costs_(other.base_costs_), has_base_(other.has_base_), stamp_ns_(other.stamp_ns_),
+      // 副本是**新的身份**：原件和副本各写 300 次会得到同一个写入次数，
+      // 若沿用同一实例号，两张分叉后的图版本号仍会相同、引擎漏掉变化
+      // （2026-12-14 review P0）。
+      content_version_(next_instance_id() << 32), obstacle_timeout_ns_(other.obstacle_timeout_ns_) {
+}
+
+Costmap& Costmap::operator=(const Costmap& other) {
+    if (this == &other) {
+        return *this;
+    }
+    resolution_ = other.resolution_;
+    origin_ = other.origin_;
+    width_ = other.width_;
+    height_ = other.height_;
+    costs_ = other.costs_;
+    base_costs_ = other.base_costs_;
+    has_base_ = other.has_base_;
+    obstacle_free_costs_ = other.obstacle_free_costs_;
+    has_obstacle_free_ = other.has_obstacle_free_;
+    stamp_ns_ = other.stamp_ns_;
+    content_version_ = next_instance_id() << 32;
+    obstacle_timeout_ns_ = other.obstacle_timeout_ns_;
+    return *this;
 }
 
 bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error) {
@@ -146,6 +178,8 @@ bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error
         }
     }
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
     stamp_ns_ = now_ns(); // 校验全部通过、数据也写完了，才推进版本号
     ++content_version_;
     return true;
@@ -193,6 +227,8 @@ void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
     }
     if (ix1 < ix0 || iy1 < iy0) {
         save_base();
+        has_obstacle_free_ = false;
+        obstacle_free_costs_.clear();
         return;
     }
 
@@ -220,6 +256,8 @@ void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
         }
     }
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
 }
 
 void Costmap::restore_base() {
@@ -319,6 +357,9 @@ void Costmap::inflate(double inscribed_radius, double inflation_radius, double c
             static_cast<double>(kMaxInflatedCost) * std::exp(-std::max(0.01, cost_scaling) * ratio);
         costs_[i] = static_cast<uint8_t>(std::max(1.0, std::min<double>(kMaxInflatedCost, scaled)));
     }
+    // 膨胀之后这张图才是新的"无动态障碍底图"；之前它只是"膨胀前"快照。
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
 }
 
 void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
@@ -332,9 +373,17 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
         return;
     }
     // 动态层是**临时覆盖**，不是新基线：每次先回到"没有动态障碍"的那一层，再按本次列表重盖。
-    // 原来在末尾 `save_base()` 把障碍烤进了基线，于是之后 `stamp_obstacles({})`
-    // 直接 return，原位置的 255 永远清不掉（2026-12-13 review P1）。
-    restore_base();
+    //
+    // 回到哪一层？**不是** `restore_base()`——那是"膨胀前"，会把已经算好的静态膨胀一起抹掉
+    // （2026-12-14 review P1：写墙→膨胀→`stamp_obstacles({})` 后相邻膨胀格 255/75 → 1）。
+    // 用的是 `obstacle_free_costs_`：当前这张图**去掉动态障碍**的样子。
+    // 头一次盖章时它等于当时的 `costs_`（所以 `force_cost` 填出来的图也能正确清掉障碍：
+    // 那种图根本没有 `base_costs_`，`restore_base()` 是空操作，障碍就永远留在图上）。
+    if (!has_obstacle_free_) {
+        obstacle_free_costs_ = costs_;
+        has_obstacle_free_ = true;
+    }
+    costs_ = obstacle_free_costs_;
 
     // 过期障碍按"不存在"处理：人走了、影子还留在图上比没有更坏（审计 CM-3）。
     const int64_t now = stamp_ns_;
@@ -408,6 +457,11 @@ void Costmap::force_cost(int ix, int iy, uint8_t cost) {
     if (has_base_ && base_costs_.size() == costs_.size()) {
         base_costs_[index] = cost;
     }
+    // `force_cost` 是"在已经膨胀好的图上挖洞"：它同时改快照。动态层用的是
+    // `obstacle_free_costs_`，这里也一起改，否则下次 `stamp_obstacles()` 会把这次改写回滚掉。
+    if (has_obstacle_free_ && obstacle_free_costs_.size() == costs_.size()) {
+        obstacle_free_costs_[index] = cost;
+    }
     ++content_version_;
 }
 
@@ -418,6 +472,8 @@ void Costmap::set_cost(int ix, int iy, uint8_t cost) {
     restore_base();
     costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)] = cost;
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
     ++content_version_;
 }
 

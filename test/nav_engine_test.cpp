@@ -886,6 +886,43 @@ void test_unknown_blocks_hull() {
     check(pose.x < 1.33, "unknown: 车没有压进未知区");
 }
 
+/// 从同一张图复制出来的两张副本，各写同样多次，也必须是不同版本（2026-12-14 review P0）。
+///
+/// 副本原来共用原件的实例号：`Costmap a=seed, b=seed` 后各写 300 次，
+/// 版本号相同 → 引擎沿用旧安全图 → 车开过墙（对方实测重叠 6 帧）。
+void test_copied_maps_get_distinct_versions() {
+    diesel::nav::Costmap seed = make_open_map();
+    diesel::nav::Costmap a = seed;
+    diesel::nav::Costmap b = seed;
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 42; ++ix) {
+            a.set_cost(ix, iy, diesel::nav::kCostFree);   // a 保持空
+            b.set_cost(ix, iy, diesel::nav::kCostLethal); // b 加一堵墙（x≈1.90）
+        }
+    }
+    check(a.content_version() != b.content_version(), "copy: 两张副本的版本号必须不同");
+
+    diesel::nav::NavEngine engine;
+    engine.options().footprint_half_width = 0.2965;
+    engine.options().footprint_margin = 0.03;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(a, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "copy: 用 a 规划成功");
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    double worst_x = pose.x;
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(b, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        worst_x = std::max(worst_x, pose.x);
+    }
+    // 墙在 x=1.90，车心越过 1.90-0.2965-0.03≈1.57 就是压上
+    check(worst_x < 1.57, "copy: 副本里新加的墙把人挡住了");
+}
+
 } // namespace
 
 int main() {
@@ -912,6 +949,7 @@ int main() {
     test_obstacles_clear_on_empty_set();
     test_origin_change_rebuilds_derived_maps();
     test_unknown_blocks_hull();
+    test_copied_maps_get_distinct_versions();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
