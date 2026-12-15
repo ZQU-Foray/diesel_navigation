@@ -45,7 +45,7 @@
 │   ├── costmap.cpp          分层代价图：静态/禁行/膨胀/动态
 │   ├── astar_planner.cpp    A* 全局寻路（8 邻接、禁斜穿犄角、视线捷径化）
 │   ├── pursuit_controller.cpp  纯追踪控制（全向、限幅、曲率与到点降速）
-│   ├── nav_engine.cpp       主循环 + 两级膨胀（安全层 / 护栏层）+ 起终点兜底 + 安全自检 + 窄区接管
+│   ├── nav_engine.cpp       主循环 + 安全层膨胀 + 起终点兜底 + 安全自检 + 窄区接管
 │   ├── gate_align.cpp       两段式对准控制律（切段、限幅、贴墙降速）
 │   ├── params.cpp           扁平 YAML 解析：未知键报错、数值校验、文件:行 定位
 │   └── regions.cpp          区域表解析与应用：tunnel 可覆盖墙，preferred 不行
@@ -66,6 +66,7 @@
 │   ├── pursuit_controller_test.cpp  控制器用例
 │   ├── nav_engine_test.cpp  主循环：到点、拒收致死目标、重规划、NaN/dt 边界、窄区接管
 │   ├── gate_align_test.cpp  两段式对准：切段、反向、限幅、贴墙降速
+│   ├── wall_corner_test.cpp 固定回放：墙角 −69° 起步（真地图+真参数，7.85 s 到达、0 次重规划）
 │   ├── params_test.cpp      参数：默认值、两级覆盖、错键/坏值/越界必须报错
 │   ├── regions_test.cpp     区域表：解析、两种类型语义（tunnel 可开墙、preferred 不行）
 │   └── types_test.cpp       兵种接口预留（只换数值、不改接口）

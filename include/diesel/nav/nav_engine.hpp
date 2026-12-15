@@ -94,7 +94,7 @@ class NavEngine {
         double preview_time_s{0.15};
         /// 撞上去就按这个比例减速（爬行），还不行为零速并重规划。
         double creep_scale{0.25};
-        /// 沿指令弧做车身碰撞预演的时间长度（秒）。0 = 退回旧的「单点 + 圆盘护栏」检查。
+        /// 沿指令弧做车身碰撞预演的时间长度（秒）。0 = 退回旧的「单点 + 圆盘」检查。
         ///
         /// 0.6 s 的依据：0.9 m/s 下能提前看见 0.54 m，比「投影 0.15 s（0.13 m）」多出四倍
         /// 刹车距离；再长会把"远处还早着的拐角"也算成阻塞，车会无谓地停。
@@ -139,15 +139,6 @@ class NavEngine {
         double safety_margin{0.03};
         /// 到点判定的朝向容差（弧度），只在 `NavGoal::require_heading` 为真时用。
         double heading_tolerance{0.05};
-        /// 护栏膨胀的上限（× 车体半径）：正常情况按它留余量。
-        /// 0.6 × 0.32 = **0.192 m**——比半个车体多留一点，又不至于把窄口堵死。
-        double guard_ratio_max{0.6};
-        /// 护栏膨胀的下限（× 车体半径）：车已经贴得更近时按实际净空退，但**不退到这条线以下**。
-        /// 2026-11-07 定的是 0.4；在当时的「半径 0.25 m」假设下等于 0.10 m，实测横穿全图最小净空
-        /// 只有 0.11 m（比车体半宽还小，实车会蹭）。2026-11-10 调到 **0.6（与上限重合）**：
-        /// 同一批 30 组随机任务仍 30/30 到达、贴墙起步仍能出发。
-        /// **按实测车体（半宽 296.5 mm）重算后，这里的绝对值是 0.192 m，才真正够用。**
-        double guard_floor_ratio{0.6};
     };
 
     NavEngine() = default;
@@ -184,9 +175,13 @@ class NavEngine {
         return last_error_;
     }
     /// 区域表：把「栅格图看不出、但人知道能过」的通道（隧道）标成偏好。
-    /// 引擎会在安全层和护栏层**膨胀之后**再把区域刷回来，否则膨胀会把隧道口糊死。
+    /// 引擎会在安全层**膨胀之后**再把区域刷回来，否则膨胀会把隧道口糊死。
     void set_preferred_regions(const std::vector<RectRegion>& regions) {
         preferred_regions_ = regions;
+        // 区域变了 = 派生图（safe_，以及规划时的开洞）已经过期。
+        // 把版本号归零让下一个 step 重建，否则换了区域仍沿用旧的 safe_
+        // （nav_node 只在启动时调一次，现在不受影响；但这是公开接口，别留坑）。
+        safe_version_ = 0;
     }
     const std::vector<RectRegion>& preferred_regions() const {
         return preferred_regions_;
@@ -272,8 +267,6 @@ class NavEngine {
     ///        需要 0.62 m 净空，直接判死——2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
     void build_safe_map(const CostmapView& map, double inflate_radius);
 
-    /// 刹车用的"护栏地图"：只按半个车体半径膨胀——留一点余量，但不至于把窄口堵死。
-    void build_guard_map(const CostmapView& map, double radius);
     /// 把 `center` 周围 `radius` 内**被膨胀层盖住**的格子清成自由（起点/终点兜底用）。
     /// @param source 原图：原图上就是致死/未知的格子**不清**——否则会在薄墙上打出洞，
     ///               规划出的路径直接穿墙（2026-11-07 实测 33 条路径里 13 条穿墙）。
@@ -338,7 +331,6 @@ class NavEngine {
     Options options_{};
     /// 按车体半径膨胀过的地图副本：规划与安全自检都用它，不用外部原图。
     Costmap safe_{};
-    Costmap guard_{};
     /// 人标的偏好区域（隧道）：每张派生图膨胀之后都要重新刷一遍。
     std::vector<RectRegion> preferred_regions_{};
     NavGoal goal_{};

@@ -732,3 +732,20 @@ Reason:
 
 **所以留着的理由是「兜底条件写对了 + 代价为零」，不是「修好了某个 bug」。**
 真要修的是仿真复位流程：`sim_reset.py` 之后必须核对实际位姿，差 > 5 cm 就重做。
+
+## 2026-12-15 · 删掉「护栏图」：每步都建、但没有任何人读
+
+**Context**：自查（review 之后）发现 `guard_` 只在 `build_guard_map()` 里写、全仓没有任何地方读它——
+方壳碰撞预演在 2026-12-07 就改用 `safe_` 了（区域表只作用在派生图上，原始图里隧道还是黑墙），
+护栏层从此成了死代码。它每步（20 Hz）都要拷一遍静态层 + 跑一遍距离变换 + 再刷区域。
+
+**Decision**：删掉 `NavEngine::guard_`、`build_guard_map()`、每步那次调用，以及
+`Options::guard_ratio_max` / `guard_floor_ratio` 两个参数（`params.cpp` 与 `config/shared.yaml` 同步删）。
+`engine.safety_filter` / `safety_margin` / 方壳预演都不动。
+
+**验证**（60 组随机任务，种子 2027）：删前 CSV md5 `146d4f03e63fcb0502b924ca523ce383`，
+删后同 md5（逐任务一致）；墙钟 **30.95 s → 14.3–15.9 s**（约一半）。`ctest` 10/10；ASan+UBSan 也过。
+
+**为什么不是「重新接回护栏层」**：当前方壳预演 + 安全阀（3 cm 余量、逐 1 cm 采样）已经 0 帧压墙；
+护栏层的设计意图（更窄的刹车余量）已由 `safety_margin` 与 `safety_clamp` 的「按当前净空退让」覆盖。
+真要更保守的刹车余量，改 `safety_margin` 即可，不需要再多一张图。

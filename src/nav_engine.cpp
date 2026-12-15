@@ -379,23 +379,6 @@ void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     apply_preferred_regions(safe_, map, preferred_regions_);
 }
 
-void NavEngine::build_guard_map(const CostmapView& map, double radius) {
-    std::string error;
-    const Vec2 guard_origin = guard_.origin();
-    const Vec2 map_origin = map.origin();
-    if (guard_.width() != map.width() || guard_.height() != map.height() ||
-        guard_.resolution() != map.resolution() ||
-        std::fabs(guard_origin.x - map_origin.x) > 1e-9 ||
-        std::fabs(guard_origin.y - map_origin.y) > 1e-9) {
-        guard_.init(map.width(), map.height(), map.resolution(), map_origin, &error);
-    }
-    guard_.set_static_layer(map, &error);
-    if (radius > 0.0) {
-        guard_.inflate(radius, radius * 1.2, 3.0);
-    }
-    apply_preferred_regions(guard_, map, preferred_regions_);
-}
-
 void NavEngine::clear_disc(Costmap& map, const CostmapView& source, const Vec2& center,
                            double radius) {
     int cx = 0;
@@ -1099,10 +1082,6 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     // （2026-11-10 实测：半径按 0.25 假设时最小净空 0.11 m；按实测车体 593 mm 重算后，
     //  0.6 × 0.32 = 0.192 m 才够），所以这个值是要拿来权衡的，不该写死。
     const double here_clear = local_clearance(safe_, Vec2{pose.x, pose.y});
-    const double guard_radius =
-        std::min(options_.robot_radius * options_.guard_ratio_max,
-                 std::max(options_.robot_radius * options_.guard_floor_ratio, here_clear * 0.8));
-    build_guard_map(map, guard_radius);
     controller_.set_clearance(here_clear); // 贴墙降速用：净空越小越慢
     const double scales[4] = {1.0, 0.65, 0.4, 0.2};
     VelocityCommand chosen{};
