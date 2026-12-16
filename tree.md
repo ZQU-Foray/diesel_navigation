@@ -69,7 +69,8 @@
 │   ├── wall_corner_test.cpp 固定回放：墙角 −69° 起步（真地图+真参数，7.85 s 到达、0 次重规划）
 │   ├── params_test.cpp      参数：默认值、两级覆盖、错键/坏值/越界必须报错
 │   ├── regions_test.cpp     区域表：解析、两种类型语义（tunnel 可开墙、preferred 不行）
-│   └── types_test.cpp       兵种接口预留（只换数值、不改接口）
+│   ├── types_test.cpp       兵种接口预留（只换数值、不改接口）
+│   └── test_config_consistency.py  pytest：yaml 的键必须被 params.cpp 认得、区域表在地图内、PGM 与 yaml 对齐（CI test-python，不依赖 ROS）
 └── .github/
     └── workflows/
         └── ci.yml           复制自组织 CI 模板
