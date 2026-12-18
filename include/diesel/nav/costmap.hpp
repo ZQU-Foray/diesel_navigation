@@ -63,7 +63,10 @@ class Costmap : public CostmapView {
     void inflate(double inscribed_radius, double inflation_radius, double cost_scaling);
 
     /// 动态层：按圆心与半径把格子刷成致死（不做敌我判断，见设计 §2.1）。
-    void stamp_obstacles(const std::vector<DynamicObstacle>& obstacles);
+    /// @param now 判定「过期」用的当前时刻（纳秒）：跨包时间戳统一用 ROS 时钟域——
+    ///        节点要传 `now().nanoseconds()`。0 = 用本进程系统时钟（只给离线 / 单测用；
+    ///        `/clock` 仿真或节点时间与系统时钟不一致时会错域：2026-12-15 review 对齐里自曝）。
+    void stamp_obstacles(const std::vector<DynamicObstacle>& obstacles, int64_t now = 0);
 
     /// 动态障碍的最长存活时间（纳秒）：`stamp_ns` 早于"现在 - 这个值"的障碍按不存在处理。
     /// 0 表示不过期（不推荐：人走了、影子还在）。默认 500 ms。
@@ -97,6 +100,7 @@ class Costmap : public CostmapView {
         return width_;
     }
     uint8_t cost_at(int ix, int iy) const override;
+    bool dynamic_cell(int ix, int iy) const override;
     bool world_to_grid(const Vec2& world, int* ix, int* iy) const override;
     bool grid_to_world(int ix, int iy, Vec2* world) const override;
 
@@ -139,6 +143,11 @@ class Costmap : public CostmapView {
     /// 任何层写入之后这份快照就失效（那之后的图才是新的"干净底图"）。
     std::vector<uint8_t> obstacle_free_costs_{};
     bool has_obstacle_free_{false};
+    /// 动态障碍盖住的格子（1 = 动态层，0 = 静态层）。`dynamic_cell()` 读它，
+    /// 区域表据此跳过动态障碍（隧道只开静态墙）。
+    /// 不能靠「当前值 vs 底图」推出来：动态障碍常常正好压在静态致死格上（隧道墙就是），
+    /// 底图和当前值都是 255，差值为 0。
+    std::vector<uint8_t> dynamic_mask_{};
     double resolution_{0.05};
     Vec2 origin_{};
     int width_{0};

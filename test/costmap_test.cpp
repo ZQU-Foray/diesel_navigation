@@ -445,6 +445,61 @@ void test_set_layer_bulk_write() {
     check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "set-layer: 忽略后内容不变");
 }
 
+/// 动态障碍要能跟静态墙区分开（`dynamic_cell`）：
+/// 区域表 force_open 只许打开静态墙，不许把动态障碍一起抹掉（review P0 后半）。
+void test_dynamic_cell_marks_only_dynamic_layer() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "dyncell: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    for (int iy = 0; iy < 60; ++iy) {
+        m.set_cost(20, iy, diesel::nav::kCostLethal); // 静态墙
+    }
+    check(!m.dynamic_cell(20, 30), "dyncell: 静态墙不是动态格");
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = 0;
+    m.stamp_obstacles({obstacle});
+    int ox = 0;
+    int oy = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ox, &oy);
+    check(m.dynamic_cell(ox, oy), "dyncell: 障碍所在格是动态格");
+    check(!m.dynamic_cell(20, 30), "dyncell: 静态墙仍然不是动态格");
+    m.stamp_obstacles({});
+    check(!m.dynamic_cell(ox, oy), "dyncell: 清空后回到静态层");
+}
+
+/// 障碍过期要用调用方给的时刻（ROS 时钟域）判断，而不是本进程系统时钟。
+/// `/clock` 仿真下 header.stamp 是仿真时间，和 system_clock 不是一个域（interfaces#20
+/// 对齐里自曝）。
+void test_obstacle_expiry_uses_given_now() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "clk: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    int ax = 0;
+    int ay = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+    const int64_t t0 = 1'000'000'000'000LL; // 任意 ROS 时钟时刻（不是系统时钟的 epoch）
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = t0;
+    m.stamp_obstacles({obstacle}, t0 + 100'000'000); // 100 ms 前 → 新鲜
+    check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "clk: 新鲜的障碍要盖章");
+    m.stamp_obstacles({obstacle}, t0 + 600'000'000); // 600 ms > 默认 TTL 500 ms → 过期
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "clk: 过期障碍不算（按给定时钟）");
+}
+
 } // namespace
 
 int main() {
@@ -463,6 +518,8 @@ int main() {
     test_force_filled_map_clears_obstacles();
     test_layer_write_after_obstacles_clears_stale_cells();
     test_set_layer_bulk_write();
+    test_dynamic_cell_marks_only_dynamic_layer();
+    test_obstacle_expiry_uses_given_now();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

@@ -111,14 +111,16 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
     content_version_ = next_instance_id() << 32;
     has_obstacle_free_ = false;
     obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
     return true;
 }
 
 Costmap::Costmap(const Costmap& other)
     : obstacle_free_costs_(other.obstacle_free_costs_),
-      has_obstacle_free_(other.has_obstacle_free_), resolution_(other.resolution_),
-      origin_(other.origin_), width_(other.width_), height_(other.height_), costs_(other.costs_),
-      base_costs_(other.base_costs_), has_base_(other.has_base_), stamp_ns_(other.stamp_ns_),
+      has_obstacle_free_(other.has_obstacle_free_), dynamic_mask_(other.dynamic_mask_),
+      resolution_(other.resolution_), origin_(other.origin_), width_(other.width_),
+      height_(other.height_), costs_(other.costs_), base_costs_(other.base_costs_),
+      has_base_(other.has_base_), stamp_ns_(other.stamp_ns_),
       // 副本是**新的身份**：原件和副本各写 300 次会得到同一个写入次数，
       // 若沿用同一实例号，两张分叉后的图版本号仍会相同、引擎漏掉变化
       // （2026-12-14 review P0）。
@@ -138,6 +140,7 @@ Costmap& Costmap::operator=(const Costmap& other) {
     has_base_ = other.has_base_;
     obstacle_free_costs_ = other.obstacle_free_costs_;
     has_obstacle_free_ = other.has_obstacle_free_;
+    dynamic_mask_ = other.dynamic_mask_;
     stamp_ns_ = other.stamp_ns_;
     content_version_ = next_instance_id() << 32;
     obstacle_timeout_ns_ = other.obstacle_timeout_ns_;
@@ -279,6 +282,7 @@ void Costmap::drop_dynamic_layer() {
     }
     has_obstacle_free_ = false;
     obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
 }
 
 void Costmap::inflate(double inscribed_radius, double inflation_radius, double cost_scaling) {
@@ -377,8 +381,8 @@ void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
     obstacle_timeout_ns_ = timeout_ns;
 }
 
-void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
-    stamp_ns_ = now_ns();
+void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles, int64_t now) {
+    stamp_ns_ = (now > 0) ? now : now_ns();
     ++content_version_;
     if (width_ <= 0 || height_ <= 0) {
         return;
@@ -395,14 +399,15 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
         has_obstacle_free_ = true;
     }
     costs_ = obstacle_free_costs_;
+    dynamic_mask_.assign(costs_.size(), 0);
 
     // 过期障碍按"不存在"处理：人走了、影子还留在图上比没有更坏（审计 CM-3）。
-    const int64_t now = stamp_ns_;
+    const int64_t expire_at = stamp_ns_;
     std::vector<DynamicObstacle> fresh;
     fresh.reserve(obstacles.size());
     for (const auto& obstacle : obstacles) {
         if (obstacle_timeout_ns_ > 0 && obstacle.stamp_ns > 0 &&
-            now - obstacle.stamp_ns > obstacle_timeout_ns_) {
+            expire_at - obstacle.stamp_ns > obstacle_timeout_ns_) {
             continue;
         }
         fresh.push_back(obstacle);
@@ -442,8 +447,10 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
                 const double dx = center.x - obstacle.center.x;
                 const double dy = center.y - obstacle.center.y;
                 if (std::sqrt(dx * dx + dy * dy) <= obstacle.radius) {
-                    costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) +
-                           static_cast<size_t>(ix)] = kCostLethal;
+                    const size_t cell = static_cast<size_t>(iy) * static_cast<size_t>(width_) +
+                                        static_cast<size_t>(ix);
+                    costs_[cell] = kCostLethal;
+                    dynamic_mask_[cell] = 1;
                 }
             }
         }
@@ -466,8 +473,21 @@ void Costmap::set_layer(const std::vector<uint8_t>& values) {
     save_base();
     has_obstacle_free_ = false;
     obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
     stamp_ns_ = now_ns();
     ++content_version_;
+}
+
+bool Costmap::dynamic_cell(int ix, int iy) const {
+    if (dynamic_mask_.size() != costs_.size()) {
+        return false;
+    }
+    if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
+        return false;
+    }
+    const size_t i =
+        static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix);
+    return dynamic_mask_[i] != 0;
 }
 
 void Costmap::force_cost(int ix, int iy, uint8_t cost) {
@@ -484,6 +504,9 @@ void Costmap::force_cost(int ix, int iy, uint8_t cost) {
     // `obstacle_free_costs_`，这里也一起改，否则下次 `stamp_obstacles()` 会把这次改写回滚掉。
     if (has_obstacle_free_ && obstacle_free_costs_.size() == costs_.size()) {
         obstacle_free_costs_[index] = cost;
+    }
+    if (!dynamic_mask_.empty() && index < dynamic_mask_.size()) {
+        dynamic_mask_[index] = 0; // force_cost 把这一格改成别的代价 → 不再是动态障碍
     }
     ++content_version_;
 }

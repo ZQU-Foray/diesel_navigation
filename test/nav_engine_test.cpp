@@ -1066,6 +1066,40 @@ void test_revoke_regions_during_gate_takeover() {
     check(hits == 0, "revoke(gate): 接管中撤销区域，车壳不压墙");
 }
 
+/// 隧道区域（`force_open`）只能打开静态墙，不能把盖在上面的动态障碍一起打开
+/// （2026-12-11 review P0 后半：先写洞内障碍再开洞，障碍被抹掉、重叠 17 帧）。
+void test_tunnel_region_keeps_dynamic_obstacles() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.30, 2.55};
+    obstacle.radius = 0.15;
+    obstacle.stamp_ns = 0; // 不过期
+    map.stamp_obstacles({obstacle});
+
+    diesel::nav::NavEngine engine;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.50, 2.55, 0.0};
+    goal.xy_tolerance = 0.20;
+    const diesel::nav::NavError err =
+        engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 2.70, 0.0});
+    // 动态障碍横在 1.3 m 宽的洞里（左右各只剩 ~0.5 m），车壳过不去：
+    // 开洞后它必须还在，规划应当失败；被抹掉的话这里会误报"能过"。
+    check(err != diesel::nav::NavError::kNone,
+          "tunnel: 洞内动态障碍必须保留（区域表不许把动态障碍一起打开）");
+}
+
 } // namespace
 
 int main() {
@@ -1095,6 +1129,7 @@ int main() {
     test_copied_maps_get_distinct_versions();
     test_revoke_regions_before_takeover_zero_version();
     test_revoke_regions_during_gate_takeover();
+    test_tunnel_region_keeps_dynamic_obstacles();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

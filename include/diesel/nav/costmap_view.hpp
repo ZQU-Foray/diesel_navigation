@@ -83,6 +83,16 @@ class CostmapView {
     /// 取代价；越界返回 `kCostUnknown`。
     virtual uint8_t cost_at(int ix, int iy) const = 0;
 
+    /// 该格是不是**动态障碍盖上去的**（而不是原图里的静态墙）。
+    ///
+    /// 用途：隧道区域（`force_open`）只能打开静态墙——后来压在隧道里的动态障碍
+    /// 要照常挡路。2026-12-11 review 实测：先写洞内障碍再让区域表开洞，
+    /// 障碍被一起抹掉、车体重叠 17 帧（P0 后半）。
+    /// 默认 `false`：实现不区分静态/动态；`Costmap` 按「当前值 vs 无动态障碍底图」判。
+    virtual bool dynamic_cell(int, int) const {
+        return false;
+    }
+
     /// 世界坐标 → 栅格下标；越界返回 false。
     virtual bool world_to_grid(const Vec2& world, int* ix, int* iy) const = 0;
 
