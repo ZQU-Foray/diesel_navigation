@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -42,6 +43,7 @@
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
 
 #include "diesel/nav/costmap.hpp"
@@ -69,6 +71,12 @@ class NavNode : public rclcpp::Node {
             throw std::runtime_error(rate_error);
         }
         period_s_ = 1.0 / rate;
+        // 看门狗跑在另一个回调组 / 另一个线程上：主循环被规划（0.3–0.95 s）或地图更新堵住时，
+        // 它照样能把 cmd_vel 归零，保证指令不会活过安全阀检查过的窗口。
+        control_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        watchdog_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::SubscriptionOptions control_options;
+        control_options.callback_group = control_group_;
 
         // 参数：命令行给了 YAML 就以文件为准，否则用编译期默认值。
         NavParams loaded{};
@@ -105,7 +113,8 @@ class NavNode : public rclcpp::Node {
             const auto path_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
             path_sub_ = create_subscription<nav_msgs::msg::Path>(
                 path_topic_, path_qos,
-                [this](nav_msgs::msg::Path::SharedPtr msg) { on_external_path(*msg); });
+                [this](nav_msgs::msg::Path::SharedPtr msg) { on_external_path(*msg); },
+                control_options);
             external_mode_ = true;
             RCLCPP_INFO(get_logger(), "外部路径模式：订阅 %s（本节点不自己规划）",
                         path_topic_.c_str());
@@ -114,16 +123,23 @@ class NavNode : public rclcpp::Node {
         // 地图用 transient_local：晚启动的节点也能拿到上一张。
         const auto map_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
         map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
-            "map", map_qos, [this](nav_msgs::msg::OccupancyGrid::SharedPtr msg) { on_map(*msg); });
+            "map", map_qos, [this](nav_msgs::msg::OccupancyGrid::SharedPtr msg) { on_map(*msg); },
+            control_options);
         odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-            "odom", 10, [this](nav_msgs::msg::Odometry::SharedPtr msg) { on_odom(*msg); });
+            "odom", 10, [this](nav_msgs::msg::Odometry::SharedPtr msg) { on_odom(*msg); },
+            control_options);
         goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
             "goal_pose", 1,
-            [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(*msg); });
+            [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(*msg); },
+            control_options);
 
         const auto period = std::chrono::duration<double>(period_s_);
-        timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
-                                   [this]() { on_timer(); });
+        timer_ = create_wall_timer(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(period), [this]() { on_timer(); },
+            control_group_);
+        // 看门狗 10 ms 一次：主线程被堵住时，最迟在「检查窗口 + 抖动余量」后归零 cmd_vel。
+        watchdog_timer_ = create_wall_timer(
+            std::chrono::milliseconds(10), [this]() { on_watchdog(); }, watchdog_group_);
     }
 
   private:
@@ -274,7 +290,47 @@ class NavNode : public rclcpp::Node {
                         pose_.y, pose_.yaw * 57.29578, cmd.linear.x, cmd.angular.z,
                         engine_->last_arc_factor());
         }
+        publish_cmd(cmd, dt);
+    }
+
+    /// 看门狗 / 主线程都用这个单调时钟，不用 ROS 时钟（`/clock` 仿真下不会冻结）。
+    static int64_t steady_now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    /// 指令的抖动余量（秒）：安全阀按 `dt` 检查了这条指令，它最多只该活 `dt + 这个余量`。
+    /// 10 ms × 2.5 m/s = 2.5 cm，小于方壳余量 3 cm。
+    static constexpr double kCommandSlackS = 0.01;
+
+    /// 发布本拍指令，并记下"最迟什么时候必须被刷新"。
+    void publish_cmd(const geometry_msgs::msg::Twist& cmd, double dt) {
+        const int64_t now = steady_now_ns();
+        std::lock_guard<std::mutex> lock(cmd_mutex_);
+        publish_deadline_ns_ = now + static_cast<int64_t>((dt + kCommandSlackS) * 1e9);
+        last_cmd_nonzero_ = cmd.linear.x != 0.0 || cmd.linear.y != 0.0 || cmd.angular.z != 0.0;
         cmd_pub_->publish(cmd);
+    }
+
+    /// 看门狗（另一个线程）：主循环超过 `dt + 余量` 没刷新指令 → 把 `cmd_vel` 归零。
+    ///
+    /// 2026-12-15 review P0 的延续：同步长任务（规划 0.3–0.95 s、地图更新——现已压到 ~0）
+    /// 会把定时器堵住，上一帧指令在没有任何检查的情况下一直生效。
+    void on_watchdog() {
+        const int64_t now = steady_now_ns();
+        std::lock_guard<std::mutex> lock(cmd_mutex_);
+        if (publish_deadline_ns_ == 0 || now <= publish_deadline_ns_) {
+            return;
+        }
+        publish_deadline_ns_ = 0; // 已归零，等主循环下一次发布
+        if (!last_cmd_nonzero_) {
+            return;
+        }
+        last_cmd_nonzero_ = false;
+        geometry_msgs::msg::Twist zero{};
+        cmd_pub_->publish(zero);
+        RCLCPP_WARN(get_logger(), "主循环超过安全阀检查窗口没有刷新指令：看门狗把 cmd_vel 归零");
     }
 
     /// `control_rate` 的配置周期（秒）= 1 / rate。第一拍 dt 用它；之后用实测。
@@ -302,6 +358,14 @@ class NavNode : public rclcpp::Node {
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
     rclcpp::TimerBase::SharedPtr timer_;
+    /// 控制回调（订阅 + 主定时器）与看门狗分属两个互斥组，由多线程执行器并发跑。
+    rclcpp::CallbackGroup::SharedPtr control_group_;
+    rclcpp::CallbackGroup::SharedPtr watchdog_group_;
+    rclcpp::TimerBase::SharedPtr watchdog_timer_;
+    /// 看门狗共享状态：最近一次发布是什么时候算的、最迟什么时候必须刷新。
+    std::mutex cmd_mutex_;
+    int64_t publish_deadline_ns_{0};
+    bool last_cmd_nonzero_{false};
 };
 
 } // namespace nav
@@ -311,7 +375,11 @@ int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     try {
         auto node = std::make_shared<diesel::nav::NavNode>();
-        rclcpp::spin(node);
+        // 两个线程：一个跑控制回调（订阅 + 主定时器），一个跑看门狗；
+        // 主循环被规划等长任务堵住时，看门狗照样能把 cmd_vel 归零。
+        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        executor.add_node(node);
+        executor.spin();
     } catch (const std::exception& e) {
         RCLCPP_FATAL(rclcpp::get_logger("diesel_navigation"), "节点启动失败：%s", e.what());
         rclcpp::shutdown();
