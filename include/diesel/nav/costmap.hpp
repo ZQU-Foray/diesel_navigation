@@ -117,6 +117,13 @@ class Costmap : public CostmapView {
     void restore_base();
     /// 把当前数据记为新的"膨胀前"快照。
     void save_base();
+    /// 把**动态障碍**从当前图里摘掉（回到 `obstacle_free_costs_`），并丢掉这份快照。
+    ///
+    /// 每个层写入（`set_cost` / `inflate` / `fill_polygon` / `set_static_layer`）开头先调它：
+    /// 层写入必须从「没有动态障碍的底图」开始算，否则动态障碍会被 `save_base()` 烤进新基线、
+    /// 之后 `stamp_obstacles({})` 也清不掉（2026-12-15 review P1：盖章后插一次 set_cost/inflate，
+    /// 原来那格一直 255）。
+    void drop_dynamic_layer();
     /// 动态层是"临时覆盖"：`stamp_obstacles()` 每次都从这份**无动态障碍**的快照重盖，
     /// 这样空集合能清掉障碍、又不会把已经算好的静态膨胀一起抹掉
     /// （2026-12-14 review P1：`restore_base()` 回到的是膨胀前的图）。

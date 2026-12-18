@@ -145,6 +145,7 @@ Costmap& Costmap::operator=(const Costmap& other) {
 }
 
 bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error) {
+    drop_dynamic_layer();
     restore_base();
     if (width_ <= 0 || height_ <= 0) {
         if (error) {
@@ -191,6 +192,7 @@ void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
     if (polygon.size() < 3) {
         return;
     }
+    drop_dynamic_layer();
     restore_base();
     // 格子化会把"比一格还窄"的带整条漏掉：只判格心在不在于多边形内，2 cm 的禁行线会
     // 一条都不中（审计「fill_polygon 细窄带」）。所以再补一条：格心到任一边的距离
@@ -271,6 +273,14 @@ void Costmap::save_base() {
     has_base_ = true;
 }
 
+void Costmap::drop_dynamic_layer() {
+    if (has_obstacle_free_ && obstacle_free_costs_.size() == costs_.size()) {
+        costs_ = obstacle_free_costs_;
+    }
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+}
+
 void Costmap::inflate(double inscribed_radius, double inflation_radius, double cost_scaling) {
     stamp_ns_ = now_ns();
     ++content_version_;
@@ -278,6 +288,7 @@ void Costmap::inflate(double inscribed_radius, double inflation_radius, double c
         return;
     }
     // 幂等：每次都从"膨胀前"的数据重算，连调多次结果不变（审计 CM-1）。
+    drop_dynamic_layer();
     restore_base();
     const double inscribed = std::max(0.0, std::min(inscribed_radius, inflation_radius));
     const double decay_span = inflation_radius - inscribed;
@@ -469,6 +480,7 @@ void Costmap::set_cost(int ix, int iy, uint8_t cost) {
     if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
         return;
     }
+    drop_dynamic_layer();
     restore_base();
     costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)] = cost;
     save_base();

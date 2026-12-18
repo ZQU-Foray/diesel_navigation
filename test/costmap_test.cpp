@@ -368,6 +368,55 @@ void test_force_filled_map_clears_obstacles() {
     check(m.cost_at(bx, by) != diesel::nav::kCostLethal, "force-fill: 清空后 B 是自由的");
 }
 
+/// 盖章之后、清空之前插一次层写入（set_cost / inflate / fill_polygon），旧动态格也必须被清掉
+/// 且静态墙与膨胀代价保留（2026-12-15 review P1）。
+///
+/// 失败场景：只用 `force_cost()` 填的图没有 `base_costs_`，层写入开头的 `restore_base()`
+/// 是空操作，动态障碍被 `save_base()` 烤进新基线，之后清空清不掉（那格一直 255）。
+void test_layer_write_after_obstacles_clears_stale_cells() {
+    for (int mode = 0; mode < 3; ++mode) {
+        diesel::nav::Costmap m;
+        std::string error;
+        check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "stale: init");
+        for (int iy = 0; iy < 60; ++iy) {
+            for (int ix = 0; ix < 100; ++ix) {
+                m.force_cost(ix, iy, diesel::nav::kCostFree);
+            }
+        }
+        for (int iy = 0; iy < 60; ++iy) {
+            m.force_cost(20, iy, diesel::nav::kCostLethal); // 静态墙（force_cost 填图，无 base）
+        }
+        int ax = 0;
+        int ay = 0;
+        m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+        diesel::nav::DynamicObstacle obstacle;
+        obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+        obstacle.radius = 0.1;
+        obstacle.stamp_ns = 0;
+        m.stamp_obstacles({obstacle});
+        check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "stale: 障碍写进去了");
+
+        uint8_t band_before = 0;
+        if (mode == 0) {
+            m.set_cost(60, 30, diesel::nav::kCostLethal);
+        } else if (mode == 1) {
+            m.inflate(0.10, 0.30, 3.0);
+            band_before = m.cost_at(25, 30); // 衰减带里的一格
+            check(band_before > 0 && band_before < diesel::nav::kCostLethal,
+                  "stale: inflate 应该产生衰减带（前提）");
+        } else {
+            m.fill_polygon({{4.0, 0.0}, {4.2, 0.0}, {4.2, 2.0}, {4.0, 2.0}});
+        }
+
+        m.stamp_obstacles({});
+        check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "stale: 旧动态格被清掉");
+        check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "stale: 静态墙还在");
+        if (mode == 1) {
+            check(m.cost_at(25, 30) == band_before, "stale: 膨胀代价保留");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -384,6 +433,7 @@ int main() {
     test_bbox_clipping_keeps_edges();
     test_clear_obstacles_keeps_static_inflation();
     test_force_filled_map_clears_obstacles();
+    test_layer_write_after_obstacles_clears_stale_cells();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
