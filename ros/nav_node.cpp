@@ -25,7 +25,8 @@
 //   params_file   通用参数 YAML（同 config/shared.yaml）
 //   robot_file    车种覆盖 YAML（同 config/rmul_2027.yaml）
 //   regions_file  区域表（隧道）；空表示不用
-//   control_rate  控制周期（Hz），默认 20
+//   control_rate  控制周期（Hz），默认 20；**必须 ≥ 2 Hz**（安全阀最多检查 0.50 s 的运动，
+//                 周期更长的那段没人检查；启动时会拒绝 < 2 Hz 的配置）
 //
 // 设计取舍：位姿直接吃 odom，不做 TF 树——定位模块（diesel_localization）还没接，
 // 先保证「地图 + 位姿 + 目标 → 速度指令」这条最小闭环。接定位时只换这一处。
@@ -59,6 +60,14 @@ class NavNode : public rclcpp::Node {
         regions_file_ = declare_parameter<std::string>("regions_file", "");
         path_topic_ = declare_parameter<std::string>("path_topic", "");
         const double rate = declare_parameter<double>("control_rate", 20.0);
+        // 速度指令在下一拍之前一直有效，而安全阀一次最多检查 kSafetyCheckHorizonS 秒的运动：
+        // 周期比这个窗口长，多出来的那段就没人看过（2026-12-15 review P0：1 Hz 时 0.876 s
+        // 压上墙）。 与其悄悄限 dt 让配置「看起来支持」，不如直接拒绝。
+        std::string rate_error;
+        if (!validate_control_rate(rate, &rate_error)) {
+            RCLCPP_FATAL(get_logger(), "%s", rate_error.c_str());
+            throw std::runtime_error(rate_error);
+        }
 
         // 参数：命令行给了 YAML 就以文件为准，否则用编译期默认值。
         NavParams loaded{};
@@ -111,7 +120,7 @@ class NavNode : public rclcpp::Node {
             "goal_pose", 1,
             [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(*msg); });
 
-        const auto period = std::chrono::duration<double>(1.0 / std::max(1.0, rate));
+        const auto period = std::chrono::duration<double>(1.0 / rate);
         timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
                                    [this]() { on_timer(); });
     }
@@ -216,9 +225,16 @@ class NavNode : public rclcpp::Node {
         double dt = kPeriod;
         if (has_last_tick_) {
             const double measured = std::chrono::duration<double>(now - last_tick_).count();
-            // 上限 0.5 s：再长说明这一拍被规划或别的东西卡住了，按 0.5 处理，
-            // 免得一次「跳跃式」预演把很远的地方也算进来；下限 10 ms 防抖。
-            dt = std::clamp(measured, 0.01, 0.50);
+            // 上限 = 安全阀的检查窗口：再长说明这一拍被规划或别的东西卡住了，
+            // 本轮只按窗口检查（多出来的那段时间没有检查 —— 见下面的告警）。
+            dt = std::clamp(measured, 0.01, kSafetyCheckHorizonS);
+            if (measured > kSafetyCheckHorizonS) {
+                RCLCPP_WARN_THROTTLE(
+                    get_logger(), *get_clock(), 1000,
+                    "控制周期实测 %.3f s 超过安全阀的检查窗口 %.2f s："
+                    "这段时间里上一帧指令没有被检查过（规划/地图更新拖慢了主循环）",
+                    measured, kSafetyCheckHorizonS);
+            }
         }
         last_tick_ = now;
         has_last_tick_ = true;

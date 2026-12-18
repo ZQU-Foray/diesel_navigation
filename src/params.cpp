@@ -492,5 +492,25 @@ bool load_params(const std::string& shared_path, const std::string& robot_path, 
     return true;
 }
 
+bool validate_control_rate(double rate_hz, std::string* error) {
+    if (!(rate_hz == rate_hz) || rate_hz > 1e9) { // NaN / 离谱的大数
+        if (error != nullptr) {
+            *error = "control_rate 不是有限的正数";
+        }
+        return false;
+    }
+    if (rate_hz < kMinControlRateHz) {
+        if (error != nullptr) {
+            *error = "control_rate 太低：速度指令在下一拍之前一直有效，而安全阀一次最多检查 " +
+                     std::to_string(kSafetyCheckHorizonS) + " s 的运动。周期必须 ≤ " +
+                     std::to_string(kSafetyCheckHorizonS) + " s（control_rate ≥ " +
+                     std::to_string(kMinControlRateHz) + " Hz）；收到的是 " +
+                     std::to_string(rate_hz) + " Hz";
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace nav
 } // namespace diesel

@@ -17,6 +17,7 @@
 // 参数读错的代价特别高——它不会崩，只会「车走得怪」，然后人去找算法的问题。
 // 所以这里专门测「错了要说话」的那几条。
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -184,6 +185,21 @@ void test_repo_config_files_load() {
     check(params.pursuit.max_linear > 0.0, "repo config gives a usable speed limit");
 }
 
+/// 控制周期必须 ≤ 安全阀的检查窗口（2026-12-15 review P0：1 Hz 时 0.876 s 压上墙）。
+void test_control_rate_bounds() {
+    std::string error;
+    check(diesel::nav::validate_control_rate(20.0, &error), "20 Hz accepted");
+    check(diesel::nav::validate_control_rate(2.0, &error), "2 Hz (== horizon) accepted");
+    check(!diesel::nav::validate_control_rate(1.0, &error), "1 Hz rejected");
+    check(contains(error, "control_rate"), "error names control_rate");
+    check(!diesel::nav::validate_control_rate(0.0, &error), "0 Hz rejected");
+    check(!diesel::nav::validate_control_rate(-5.0, &error), "negative rejected");
+    check(!diesel::nav::validate_control_rate(std::nan(""), &error), "NaN rejected");
+    // 常量自洽：窗口 0.5 s → 最低 2 Hz
+    check(diesel::nav::kMinControlRateHz * diesel::nav::kSafetyCheckHorizonS == 1.0,
+          "horizon == 1 / min rate");
+}
+
 } // namespace
 
 int main() {
@@ -198,6 +214,7 @@ int main() {
     test_range_validation();
     test_missing_file_is_error();
     test_repo_config_files_load();
+    test_control_rate_bounds();
 
     if (g_failures != 0) {
         std::printf("%d test(s) failed\n", g_failures);

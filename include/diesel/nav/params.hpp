@@ -60,6 +60,21 @@ bool load_params(const std::string& shared_path, const std::string& robot_path, 
 /// @note 单独暴露出来，是因为调用方可能自己拼参数而不读文件。
 bool validate_params(const NavParams& params, std::string* error);
 
+/// 输出安全阀一次最多检查多长的运动（秒）。
+///
+/// 对应 `ros/nav_node.cpp` 里 `dt` 的上限：一条速度指令在两拍之间一直有效，
+/// 安全阀只按这一拍量到的 `dt` 检查，所以**控制周期必须 ≤ 这个窗口**。
+/// 2026-12-15 review P0：节点接受 `control_rate=1.0`，`dt` 却被限在 0.50 s，
+/// 0.876 s 时车压上侧墙（22 帧接触）。
+constexpr double kSafetyCheckHorizonS = 0.50;
+
+/// 支持的最低控制频率（Hz）= 1 / `kSafetyCheckHorizonS` = 2 Hz。
+constexpr double kMinControlRateHz = 1.0 / kSafetyCheckHorizonS;
+
+/// 控制周期（Hz）是否在支持范围。
+/// 拒绝「周期 > 安全阀检查窗口」的配置（那段时间没人看过）。
+bool validate_control_rate(double rate_hz, std::string* error);
+
 } // namespace nav
 } // namespace diesel
 
