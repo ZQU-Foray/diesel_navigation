@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -500,6 +501,23 @@ void test_obstacle_expiry_uses_given_now() {
     check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "clk: 过期障碍不算（按给定时钟）");
 }
 
+/// 地图几何要是非有限值：NaN 分辨率能过原来的 `<= 0` 检查（NaN 比较为假），
+/// 之后所有 world→grid 换算都成 NaN，引擎每一步都会"看不见墙"。init 必须拒。
+void test_init_rejects_non_finite_geometry() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(!m.init(10, 10, std::nan(""), diesel::nav::Vec2{0.0, 0.0}, &error),
+          "init: NaN resolution rejected");
+    check(!m.init(10, 10, std::numeric_limits<double>::infinity(), diesel::nav::Vec2{0.0, 0.0},
+                  &error),
+          "init: inf resolution rejected");
+    check(!m.init(10, 10, 0.05, diesel::nav::Vec2{std::nan(""), 0.0}, &error),
+          "init: NaN origin.x rejected");
+    check(!m.init(10, 10, 0.05, diesel::nav::Vec2{0.0, std::nan("")}, &error),
+          "init: NaN origin.y rejected");
+    check(m.init(10, 10, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "init: normal geometry ok");
+}
+
 } // namespace
 
 int main() {
@@ -520,6 +538,7 @@ int main() {
     test_set_layer_bulk_write();
     test_dynamic_cell_marks_only_dynamic_layer();
     test_obstacle_expiry_uses_given_now();
+    test_init_rejects_non_finite_geometry();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

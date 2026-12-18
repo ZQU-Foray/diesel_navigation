@@ -91,9 +91,15 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
         }
         return false;
     }
-    if (resolution <= 0.0) {
+    if (!(resolution > 0.0) || !std::isfinite(resolution)) {
         if (error) {
-            *error = "costmap resolution must be positive";
+            *error = "costmap resolution must be a finite positive number";
+        }
+        return false;
+    }
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+        if (error) {
+            *error = "costmap origin must be finite";
         }
         return false;
     }
