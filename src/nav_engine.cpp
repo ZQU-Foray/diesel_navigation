@@ -699,6 +699,7 @@ void NavEngine::reset() {
     path_.clear();
     status_ = NavStatus::kIdle;
     last_error_ = NavError::kNone;
+    last_out_ = VelocityCommand{};
     replans_ = 0;
     best_goal_distance_ = 0.0;
     stall_timer_s_ = 0.0;
@@ -741,6 +742,7 @@ void NavEngine::set_external_path(const Path& path) {
     controller_.reset();
     status_ = NavStatus::kFollowing;
     last_error_ = NavError::kNone;
+    last_out_ = VelocityCommand{};
     replans_ = 0;
     stall_timer_s_ = 0.0;
     const Pose2 start = path.front();
@@ -782,6 +784,7 @@ NavError NavEngine::set_goal(const CostmapView& map, const NavGoal& goal, const 
     }
     // 让控制器从零速重新起步：换目标时保留上一段的速度没有意义。
     controller_.reset();
+    last_out_ = VelocityCommand{};
     status_ = NavStatus::kFollowing;
     best_goal_distance_ = distance(Vec2{pose.x, pose.y}, Vec2{goal.pose.x, goal.pose.y});
     has_baseline_ = true;
@@ -994,6 +997,17 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         return NavError::kInvalidInput;
     }
     *out = VelocityCommand{};
+    const NavError err = step_impl(map, pose, dt, out);
+    last_out_ = *out; // 下一拍到点收速判定用
+    return err;
+}
+
+NavError NavEngine::step_impl(const CostmapView& map, const Pose2& pose, double dt,
+                              VelocityCommand* out) {
+    if (out == nullptr) {
+        return NavError::kInvalidInput;
+    }
+    *out = VelocityCommand{};
 
     // 非法输入必须挡住：dt<=0 会让控制器算不出方向，NaN 位姿会让所有比较都为假——
     // 不挡的话，NaN 位姿会被 reached() 判成"到了"（2026-11-07 实测：status 变成 kReached）。
@@ -1019,15 +1033,6 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         return last_error_;
     }
 
-    // 1) 到点判定先做：到了就不该再踩油门。
-    if (reached(pose)) {
-        status_ = NavStatus::kReached;
-        last_error_ = NavError::kNone;
-        controller_.reset();
-        *out = VelocityCommand{};
-        return NavError::kNone;
-    }
-
     // 1.2) 预演/净空要读 safe_：外部路径模式下 set_goal/replan 没跑过，这里补一次。
     //      保证「方壳预演 / 净空」用的永远是「区域表已放开」的那张图，而不是原始 PGM。
     //
@@ -1046,6 +1051,32 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
         build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
         safe_version_ = map_version;
         safe_invalid_ = false;
+    }
+
+    // 1) 到点判定：到了就不该再踩油门。
+    //    但上一拍还在以高于 `max_accel*dt` 的速度跑时不能直接清零——那是单帧阶跃，
+    //    违反 `max_accel` 契约（审计 PC-3 只修了控制器内部，引擎这一层原来绕过了它）。
+    //    这时按一步限幅把上一拍指令收下来（方向不动、角速度归零；过安全阀），
+    //    下一拍速度降到一步之内再判到达。
+    if (reached(pose)) {
+        const double speed = std::hypot(last_out_.vx, last_out_.vy);
+        const double max_delta = controller_params_.max_accel * dt;
+        if (speed <= max_delta) {
+            status_ = NavStatus::kReached;
+            last_error_ = NavError::kNone;
+            controller_.reset();
+            *out = VelocityCommand{};
+            return NavError::kNone;
+        }
+        VelocityCommand slow = last_out_;
+        const double k = max_delta / speed; // (0, 1)
+        slow.vx *= (1.0 - k);
+        slow.vy *= (1.0 - k);
+        slow.omega = 0.0;
+        safety_clamp(safe_, pose, dt, &slow);
+        *out = slow;
+        last_error_ = NavError::kNone;
+        return NavError::kNone;
     }
 
     // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。

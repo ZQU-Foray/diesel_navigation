@@ -252,6 +252,9 @@ class NavEngine {
     /// 重新规划；成功则更新 `path_` 并回到 `kFollowing`。
     NavError replan(const CostmapView& map, const Pose2& pose);
 
+    /// `step()` 的本体。`step()` 在外面记下这一拍真正发出去的指令（到点收速要用）。
+    NavError step_impl(const CostmapView& map, const Pose2& pose, double dt, VelocityCommand* out);
+
     /// 窄区入口对齐（2026-12-02）：接近隧道口时先把车头摆正，再往里开。
     ///
     /// 差速车只有行进中的弧线转弯可用，而 A\* 给的线常从墙角直插洞口：车带着 20° 的歪
@@ -362,6 +365,10 @@ class NavEngine {
     bool external_mode_{false};
     /// 最近一帧弧预演的比例（诊断用，不参与控制）。
     double last_arc_factor_{1.0};
+    /// 上一拍真正发出去的指令（`step()` 出口处记录）。
+    /// 到点判定用它决定能不能立刻清零：上一拍还在快跑就直接归零等于单帧阶跃、
+    /// 违反 `max_accel` 契约（审计 PC-3 只修了控制器内部，引擎这一层绕过它）。
+    VelocityCommand last_out_{};
     /// 窄区接管状态：只在「洞口前」这一段激活，过出口就交回普通控制。
     GateAlignController gate_{};
     GateAlignParams gate_params_{};

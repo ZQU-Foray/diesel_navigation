@@ -1070,6 +1070,42 @@ void test_planner_budget_comes_from_params() {
           "budget: 默认预算能规划出来");
 }
 
+/// 到点那一下也不能一帧从 0.375 m/s 直接清零：`max_accel*dt` 的契约在引擎这一层也得守。
+///
+/// 审计 PC-3 只修了控制器内部的到点收速；引擎的 `reached()` 直接 `*out = 0`，绕过了它
+/// （默认配置到点前 0.375 m/s，一步清零 = 7.5 m/s²，限幅 6.0）。
+void test_reached_respects_accel_limit() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{2.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "stop-ramp: plan ok");
+    const double limit = diesel::nav::PursuitParams{}.max_accel * kDt;
+    diesel::nav::Pose2 pose{0.50, 1.50, 0.0};
+    double prev = 0.0;
+    bool arrived = false;
+    for (int i = 0; i < 400; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        const double speed = std::hypot(cmd.vx, cmd.vy);
+        if (std::fabs(speed - prev) > limit + 1e-6) {
+            check(false, "stop-ramp: 单步速度变化超过 max_accel*dt（到点瞬停？）");
+            return;
+        }
+        prev = speed;
+        if (engine.status() == diesel::nav::NavStatus::kReached) {
+            arrived = true;
+            break;
+        }
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+    }
+    check(arrived, "stop-ramp: 最终到达");
+}
+
 /// 窄区接管进行中撤销区域表：接管必须立刻作废，不能按旧轴线继续往墙里开（2026-12-15 review P0）。
 void test_revoke_regions_during_gate_takeover() {
     diesel::nav::Costmap map = make_open_map();
@@ -1183,6 +1219,7 @@ int main() {
     test_revoke_regions_before_takeover_zero_version();
     test_zero_version_view_sees_inplace_update();
     test_planner_budget_comes_from_params();
+    test_reached_respects_accel_limit();
     test_revoke_regions_during_gate_takeover();
     test_tunnel_region_keeps_dynamic_obstacles();
 
