@@ -93,6 +93,9 @@ class NavNode : public rclcpp::Node {
         }
         engine_ = std::make_unique<NavEngine>(loaded.astar, loaded.pursuit);
         engine_->options() = loaded.engine;
+        // 安全阀的扫描窗口把「看门狗 deadline 后最多再等一个轮询周期」也算进去，
+        // 这样「检查过的窗口」= 指令最坏存活窗口（见 kCommandSlackS / kWatchdogPollS）。
+        engine_->options().safety_window_extra_s = kCommandSlackS + kWatchdogPollS;
 
         if (!regions_file_.empty()) {
             std::vector<RectRegion> regions;
@@ -137,23 +140,24 @@ class NavNode : public rclcpp::Node {
         timer_ = create_wall_timer(
             std::chrono::duration_cast<std::chrono::nanoseconds>(period), [this]() { on_timer(); },
             control_group_);
-        // 看门狗 10 ms 一次：主线程被堵住时，最迟在「检查窗口 + 抖动余量」后归零 cmd_vel。
+        // 看门狗轮询：主线程被堵住时，最迟在 deadline + 一个轮询周期后归零 cmd_vel。
         watchdog_timer_ = create_wall_timer(
-            std::chrono::milliseconds(10), [this]() { on_watchdog(); }, watchdog_group_);
+            std::chrono::duration<double>(kWatchdogPollS), [this]() { on_watchdog(); },
+            watchdog_group_);
     }
 
   private:
     /// 占据栅格 → 代价图：-1 未知、>=65 视为墙（阈值与 nav2 的默认一致）。
     void on_map(const nav_msgs::msg::OccupancyGrid& msg) {
         const auto& info = msg.info;
-        std::string error;
-        if (!map_.init(static_cast<int>(info.width), static_cast<int>(info.height), info.resolution,
-                       Vec2{info.origin.position.x, info.origin.position.y}, &error)) {
-            RCLCPP_ERROR(get_logger(), "地图初始化失败：%s", error.c_str());
-            return;
+        const size_t expect = static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
+        if (expect == 0 || msg.data.size() != expect) {
+            RCLCPP_ERROR(get_logger(),
+                         "地图数据长度不符：%u x %u 需要 %zu 格，收到 %zu 格，忽略这一张",
+                         info.width, info.height, expect, msg.data.size());
+            return; // 越界读 msg.data 会踩内存
         }
-        std::vector<uint8_t> values(static_cast<size_t>(info.width) *
-                                    static_cast<size_t>(info.height));
+        std::vector<uint8_t> values(expect);
         for (int y = 0; y < static_cast<int>(info.height); ++y) {
             for (int x = 0; x < static_cast<int>(info.width); ++x) {
                 const int8_t value = msg.data[static_cast<size_t>(y) * info.width + x];
@@ -167,10 +171,30 @@ class NavNode : public rclcpp::Node {
                        static_cast<size_t>(x)] = cost;
             }
         }
+        // 与上一张完全相同（有的上游会按周期重发同一张图）：什么都不做。
+        // 否则每条 /map 都在控制线程里重规划一次（0.3–0.95 s），还把控制器和接管状态清掉。
+        const Vec2 origin{info.origin.position.x, info.origin.position.y};
+        if (has_map_ && static_cast<int>(info.width) == last_map_w_ &&
+            static_cast<int>(info.height) == last_map_h_ &&
+            info.resolution == last_map_resolution_ && origin.x == last_map_origin_.x &&
+            origin.y == last_map_origin_.y && values == last_map_values_) {
+            return;
+        }
+        std::string error;
+        if (!map_.init(static_cast<int>(info.width), static_cast<int>(info.height), info.resolution,
+                       origin, &error)) {
+            RCLCPP_ERROR(get_logger(), "地图初始化失败：%s", error.c_str());
+            return;
+        }
         // 批量写入：逐格 set_cost 每次都要复制整张图（O(N)），512×352 整图要 ~0.9 s，
         // 会把 20 Hz 控制循环堵住、上一帧 cmd_vel 超出安全阀的检查窗口
         // （2026-12-15 review 实测发布间隔 0.81–0.90 s）。
         map_.set_layer(values);
+        last_map_w_ = static_cast<int>(info.width);
+        last_map_h_ = static_cast<int>(info.height);
+        last_map_resolution_ = info.resolution;
+        last_map_origin_ = origin;
+        last_map_values_ = values;
         has_map_ = true;
         RCLCPP_INFO(get_logger(), "地图就绪：%d x %d，%.3f m/格", map_.width(), map_.height(),
                     map_.resolution());
@@ -186,7 +210,16 @@ class NavNode : public rclcpp::Node {
         pose_.y = p.y;
         // yaw（绕 z 轴）
         pose_.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        last_odom_ = std::chrono::steady_clock::now();
+        // 目标比第一帧位姿先到：on_goal/on_map 都会因为"还缺位姿"跳过规划，这里补一次。
+        // 不补的话引擎一直停在 kIdle，step() 只会回 kInvalidInput，车永远不动
+        // （map 是 transient_local 只来一次，也不会再触发 on_map 的补规划）。
+        const bool first_pose = !has_pose_;
         has_pose_ = true;
+        if (first_pose && has_goal_ && has_map_ && !external_mode_) {
+            RCLCPP_INFO(get_logger(), "位姿就绪，补做之前挂起目标的规划");
+            replan();
+        }
     }
 
     void on_external_path(const nav_msgs::msg::Path& msg) {
@@ -263,8 +296,18 @@ class NavNode : public rclcpp::Node {
         last_tick_ = now;
         has_last_tick_ = true;
 
+        // 位姿新鲜度：odom 断流就按零速走。否则会拿着冻结的位姿继续算指令，
+        // 速率限幅还会把它推到满速（2026-12-18 独立审计 · P0）。
+        const double pose_age =
+            has_pose_ ? std::chrono::duration<double>(now - last_odom_).count() : 0.0;
+        const bool pose_stale = has_pose_ && pose_age > kPoseTimeoutS;
+        if (pose_stale) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                                 "odom 已经 %.2f s 没更新（上限 %.2f s）：不闭环，按零速发",
+                                 pose_age, kPoseTimeoutS);
+        }
         geometry_msgs::msg::Twist cmd{}; // 默认零速
-        if (engine_ != nullptr && has_map_ && has_pose_ && has_goal_) {
+        if (engine_ != nullptr && has_map_ && has_pose_ && has_goal_ && !pose_stale) {
             VelocityCommand command{};
             const NavError error = engine_->step(map_, pose_, dt, &command);
             cmd.linear.x = command.vx;
@@ -300,9 +343,16 @@ class NavNode : public rclcpp::Node {
             .count();
     }
 
-    /// 指令的抖动余量（秒）：安全阀按 `dt` 检查了这条指令，它最多只该活 `dt + 这个余量`。
-    /// 10 ms × 2.5 m/s = 2.5 cm，小于方壳余量 3 cm。
+    /// 指令的抖动余量（秒）：deadline = 发布时刻 + dt + 这个余量，给定时器抖动留的。
+    /// 看门狗还要最多等一个轮询周期（`kWatchdogPollS`）才会发现过期 → 指令最坏活
+    /// `dt + kCommandSlackS + kWatchdogPollS`；引擎的安全阀扫描窗口按这个和开
+    /// （`Options::safety_window_extra_s`），检查窗口与存活窗口对齐。
     static constexpr double kCommandSlackS = 0.01;
+    /// 看门狗轮询周期（秒）：deadline 过期后最多再这么久才发出零速。
+    static constexpr double kWatchdogPollS = 0.01;
+    /// 位姿（odom）最长允许不更新多久（秒）：250 ms 是决策侧/PR #4 `PoseGuard` 的同口径默认
+    /// （20 Hz × 5 帧）。超了就零速，不拿冻结位姿闭环。
+    static constexpr double kPoseTimeoutS = 0.25;
 
     /// 发布本拍指令，并记下"最迟什么时候必须被刷新"。
     void publish_cmd(const geometry_msgs::msg::Twist& cmd, double dt) {
@@ -347,8 +397,16 @@ class NavNode : public rclcpp::Node {
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     std::unique_ptr<NavEngine> engine_;
     Costmap map_;
+    /// 上一张地图的指纹（宽高/分辨率/原点/像素）：内容完全相同的重发直接跳过。
+    int last_map_w_{0};
+    int last_map_h_{0};
+    double last_map_resolution_{0.0};
+    Vec2 last_map_origin_{};
+    std::vector<uint8_t> last_map_values_;
     NavGoal goal_;
     Pose2 pose_{};
+    /// 最近一帧 odom 的到达时刻（单调时钟）。`on_timer` 用它判位姿新鲜度。
+    std::chrono::steady_clock::time_point last_odom_{};
     bool has_map_{false};
     bool has_pose_{false};
     bool has_goal_{false};
