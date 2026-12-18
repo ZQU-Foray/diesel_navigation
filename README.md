@@ -126,6 +126,11 @@ ctest --test-dir ~/.cache/diesel-navigation-build --output-on-failure
 - **键名写错、数值不合法都会报错并指到「文件:行」**——静默忽略的代价是「调了半天，发现改的是另一个名字」；
 - 每个键的默认值与来历（哪些是**待实测**的借用值）都写在 `config/shared.yaml` 的注释里。
 
+> **升级注意（2026-12-15）**：`engine.guard_ratio_max` 与 `engine.guard_floor_ratio` 已删除
+> （「护栏图」在 2026-12-15 删掉了：方壳预演早就改用安全层，那张图每步都建、没人读）。
+> 从旧版拷来的 `shared.yaml` 如果还留着这两行，加载会因**未知键**直接报错退出——删掉即可。
+> 删掉之后 `ctest` 与 `nav_demo` 行为与之前一致（60 组随机任务逐字节一致）。
+
 ### 区域表（隧道）
 
 2027 场地有两条隧道，PGM 把它们画成实心黑柱（图中量到的墙厚约 0.44 m）——**图上看着就是墙**，
@@ -164,6 +169,10 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 | 发布 | `cmd_vel` | `geometry_msgs/Twist`（`vx`/`vy`/`omega`） |
 
 参数：`params_file`、`robot_file`、`regions_file`、`control_rate`（默认 20 Hz）。
+**`control_rate` 必须 ≥ 2 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.cpp` 里 `dt` 的上限），
+而一条速度指令在下一拍之前一直有效。周期比这个窗口长，多出来的那段就没人看过——
+2026-12-15 review 实测 1 Hz 时车在 0.876 s 压上侧墙（22 帧接触）。节点会在启动时拒绝 `control_rate < 2`。
+主循环被规划/地图更新拖慢到超过 0.50 s 时会打 `WARN`（那一拍多出来的时间同样没有检查）。
 
 ```bash
 source /opt/ros/humble/setup.bash && colcon build

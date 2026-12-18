@@ -749,3 +749,30 @@ Reason:
 **为什么不是「重新接回护栏层」**：当前方壳预演 + 安全阀（3 cm 余量、逐 1 cm 采样）已经 0 帧压墙；
 护栏层的设计意图（更窄的刹车余量）已由 `safety_margin` 与 `safety_clamp` 的「按当前净空退让」覆盖。
 真要更保守的刹车余量，改 `safety_margin` 即可，不需要再多一张图。
+
+## 2026-12-15 晚 · review 第 5 轮：控制周期下限、区域失效标志、动态层交叉写
+
+**Context**：`hxsdds` 对 `e25cad7` 的续测又提了 2×P0 + 1×P1 + 1×P2。
+
+1. **P0 控制周期**：节点接受 `control_rate=1.0`（周期 1 s），`on_timer` 却把 `dt` 限在 0.50 s——
+   安全阀只检查了前 0.50 s 的运动，1 Hz 时 0.876 s 压上侧墙（22 帧接触）。
+2. **P0 区域撤销**：`set_preferred_regions({})` 后，`content_version()==0` 的地图视图沿用旧放行图
+   （7 帧重叠，接管期间撤销 24 帧）；`safe_version_=0` 的哨兵和合法版本 0 撞上了。
+3. **P1 动态层交叉写**：`force_cost()` 填的图盖章后插一次 `set_cost()` / `inflate()` / `fill_polygon()`，
+   旧动态格清不掉（层写入开头的 `restore_base()` 是空操作，障碍被 `save_base()` 烤进基线）。
+4. **P2**：删掉的 `engine.guard_ratio_max` / `guard_floor_ratio` 要写进升级说明（旧配置会因未知键退出）。
+
+**Decision**：
+
+- 控制周期下限 **2 Hz**（`kSafetyCheckHorizonS = 0.50 s`、`kMinControlRateHz = 1/0.50`，定义在 `params.hpp`；
+  `validate_control_rate()` 校验，`nav_node` 启动时直接拒绝 < 2 Hz）；`on_timer` 的 dt 上限改用同一个常量，
+  实测周期超过窗口时 `WARN_THROTTLE` 告警（那一拍多出来的时间没人检查）。
+- `NavEngine::safe_invalid_` 独立于 `safe_version_`（`content_version()==0` 是合法值）；
+  `set_preferred_regions()` 置位 + 作废进行中的 `gate_active_`（`controller_.reset()`）。
+- `Costmap::drop_dynamic_layer()`：层写入开头先摘掉动态障碍（用 `obstacle_free_costs_`）再 `restore_base()`。
+- README / shared.yaml / nav_node 注释写明升级注意与控制周期下限。
+
+**验证**：`ctest` 10/10（新增 5 条用例：控制周期边界、动态层交叉写、零版本视图撤销、接管中撤销）；
+ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致（`146d4f03…`）；
+1 Hz / 20 Hz 对照由 `test_control_rate_bounds` 覆盖（1 Hz 被拒、20 Hz 接受）。
+旧行为复现（临时回退修复）：动态层 3 个 FAIL、零版本撤销 1 个 FAIL，说明用例确实咬住了 bug。
