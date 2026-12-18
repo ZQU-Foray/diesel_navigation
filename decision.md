@@ -806,3 +806,20 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 - README 补看门狗说明（主循环被规划堵住时，独立线程看门狗最迟 `dt + 10 ms` 归零 `cmd_vel`）。
 
 **验证**：`ctest` 10/10（新增 2 个用例）、ASan+UBSan 10/10、`colcon build` 通过、clang-format 23.1.5 干净、1000×2 随机压测与上一版逐字节一致。
+
+## 2026-12-18 · 再核查（第二轮）：独立审计的 5 项 + 输入兜底
+
+**Context**：用户「再核查一次」；自己负责的仓、发现问题就修、不发 PR 评论。另起了一个只读审计（subagent）交叉看。
+
+**已修**：
+
+- **P0 · 位姿失联**：`/odom` 断流后 `on_odom` 不再更新，`on_timer` 仍拿冻结位姿闭环（速率限幅会推到满速）→ 现在 >250 ms 没有新 odom 就零速、不 step（PR #4 `PoseGuard` 同口径；完整守卫仍归 PR #4）。odom 恢复后自动继续。
+- **P1 · 目标早于位姿到达被静默吞掉**：`on_goal`/`on_map` 都因缺位姿跳过规划，`on_odom` 从不补 → 引擎停 kIdle 永远不动；第一帧位姿到达时补一次 `replan()`。
+- **P1 · 看门狗最坏存活窗口是 `dt + 20 ms`**（deadline 之后还要等一个 10 ms 轮询），README/注释原来写 `dt + 10 ms`：新增 `Options::safety_window_extra_s`，节点传 `kCommandSlackS + kWatchdogPollS = 0.02`，安全阀按 `dt + 0.02` 扫；检查窗口与存活窗口对齐（库/压测默认 0，行为不变）。
+- **P1 · `astar.max_expansions` 是死配置**：`plan_once` 用默认 `PlanningOptions`（120000），配置的 200000 从没传下去 → `options.max_expansions = planner_params_.max_expansions`。
+- **P1 · 隧道内脱困探测用原始 map**：force_open 的洞在原始图里仍是墙 → 8 方向全死、卡死；改 `segment_clear(safe_, …)`。
+- 输入兜底：`/map` 内容与上一张完全相同时跳过（不重建、不重规划，免得上游周期重发把控制线程每帧堵 0.3–0.95 s）；`on_map` 校验 `data.size() == 宽×高`；`Costmap::init` 拒绝非有限分辨率/原点。
+
+**验证**：`ctest` 10/10（新增 `astar.max_expansions` 接线用例、init 非有限几何用例；`max_expansions` 用例拿掉修复会失败，已验）、ASan+UBSan 10/10、`colcon build`、clang-format 23.1.5、1000×2 压测 md5 与上一版一致（预算/脱困改动在这批种子上未触发）。
+
+**未修（记录）**：到点 `reached()` 仍是直接零速（绕过 `max_accel` 限幅；舒适性 P1，改动会动到达判定与全量基线）；`stanley` 路径不读 `clearance_`/`lookahead_scale_`（默认关闭）；换图时的重规划仍同步在控制线程（看门狗兜底）。
