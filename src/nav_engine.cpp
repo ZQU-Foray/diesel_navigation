@@ -1031,8 +1031,12 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     //      沿用旧 `safe_` 等于对障碍视而不见——2026-12-11 / 12-12 两次 review 实测分别重叠 7 / 17
     //      帧。
     const uint64_t map_version = map.content_version();
-    if (safe_invalid_ || safe_.width() != map.width() || safe_.height() != map.height() ||
-        safe_version_ != map_version) {
+    // 0 = "实现不提供版本信息"（接口约定），不能拿来判"没变"：内容随时可能改过，
+    // 每次 step 都得重建。只比版本号（0 == 0）会把旧安全图一直用下去——内容在
+    // 原地改了（比如加一堵墙）车会直接开过去（同类 2026-12-12 / 12-13 review P0）。
+    const bool version_unknown = map_version == 0;
+    if (safe_invalid_ || version_unknown || safe_.width() != map.width() ||
+        safe_.height() != map.height() || safe_version_ != map_version) {
         const bool use_footprint = options_.footprint_half_width > 0.0;
         build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
         safe_version_ = map_version;

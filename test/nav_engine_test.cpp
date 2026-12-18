@@ -1017,6 +1017,37 @@ void test_revoke_regions_before_takeover_zero_version() {
     check(hits == 0, "revoke(zero): 撤销区域后车壳不压墙");
 }
 
+/// `content_version()` 一直返回 0（"无版本信息"）的视图：内容变没变没法判断，
+/// 按接口约定必须当"可能变了"——每次 `step()` 都重建安全图。
+///
+/// 只比版本号会把 0 == 0 判成"没变"，安全图永远停在第一版：规划后在原地加一堵墙，
+/// 车直接开过去（和 2026-12-12 / 12-13 两次 review P0 同类，那次靠 content_version 修，
+/// 这次是它退化成 0 的情况）。
+void test_zero_version_view_sees_inplace_update() {
+    ZeroVersionMap map = make_zero_version_open_map();
+    diesel::nav::NavEngine engine;
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    check(engine.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "zero-version: plan ok");
+
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 38; ix <= 42; ++ix) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal); // 视图版本号还是 0
+        }
+    }
+    diesel::nav::Pose2 pose{1.00, 1.50, 0.0};
+    const double wall_x = 0.025 + 0.05 * 38.0;
+    for (int i = 0; i < 80; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+    }
+    check(pose.x < wall_x - 0.15, "zero-version: 就地加的墙把人挡住了");
+}
+
 /// 窄区接管进行中撤销区域表：接管必须立刻作废，不能按旧轴线继续往墙里开（2026-12-15 review P0）。
 void test_revoke_regions_during_gate_takeover() {
     diesel::nav::Costmap map = make_open_map();
@@ -1128,6 +1159,7 @@ int main() {
     test_unknown_blocks_hull();
     test_copied_maps_get_distinct_versions();
     test_revoke_regions_before_takeover_zero_version();
+    test_zero_version_view_sees_inplace_update();
     test_revoke_regions_during_gate_takeover();
     test_tunnel_region_keeps_dynamic_obstacles();
 

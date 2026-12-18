@@ -375,6 +375,8 @@ class NavEngine {
     /// `safe_` 是根据哪一版地图建的（`CostmapView::content_version()`）。
     /// 只比宽高会漏掉「同尺寸、内容变了」的更新；只看 `stamp_ns()` 会漏掉就地 `set_cost()` 写入
     /// （2026-12-11 / 12-12 两次 review 的 P0）。
+    /// 版本号 **0 = "没有版本信息"**（接口约定）：`step()` 见到 0 一律重建安全图，
+    /// 不能拿它跟 `safe_version_` 比——0 == 0 会让安全图永远停在第一版。
     uint64_t safe_version_{0};
     /// `safe_` **必须重建**（区域表改了 / reset 之后）。和版本号分开：
     /// `content_version() == 0` 是接口允许的合法值（"无版本信息"），不能当"失效"用。
