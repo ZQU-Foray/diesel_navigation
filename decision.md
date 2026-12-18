@@ -776,3 +776,20 @@ Reason:
 ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致（`146d4f03…`）；
 1 Hz / 20 Hz 对照由 `test_control_rate_bounds` 覆盖（1 Hz 被拒、20 Hz 接受）。
 旧行为复现（临时回退修复）：动态层 3 个 FAIL、零版本撤销 1 个 FAIL，说明用例确实咬住了 bug。
+
+## 2026-12-18 · 自查收尾：地图热更新 O(N²)、隧道开洞盖动态障碍、cmd_vel 看门狗
+
+**Context**：12-18 自查发现三个 P0 级问题（用户口径：nav 仓自己负责，发现就修、不用发 PR 评论）：
+1. `Costmap::set_cost()` 每格都 restore_base+save_base 复制整图 → `nav_node::on_map` 逐格写 512×352 图 O(N²)，实测 **0.918 s**（= 对方观测的发布间隔 0.81–0.90 s）；
+2. 隧道区域 `force_open` 会把预先写在洞内的动态障碍一并抹掉（review P0 后半，17 帧重叠）；
+3. 同步规划 0.3–0.95 s 会堵住 20 Hz 定时器，上一帧 cmd_vel 超出安全阀按 dt 检查的窗口。
+
+**Decision**：
+
+- `Costmap::set_layer(values)` 整层批量写入（只做一次快照）；`nav_node::on_map` 改用它；重测 `init+set_layer` **0.0001 s**。
+- `Costmap::dynamic_cell()` + `dynamic_mask_`：`stamp_obstacles` 时记录被动态障碍盖住的格子；`apply_preferred_regions` 跳过这些格子（隧道只开静态墙）。不能用「当前值 vs 底图」推：动态障碍常压在静态致死格上，差值为 0。
+- `stamp_obstacles(obstacles, now)` 增加可选 `now`（ROS 时钟域）；默认 0 走系统时钟（离线/单测）。节点传 `now().nanoseconds()`（随 PR #4 重接）。
+- `nav_node`：两个互斥回调组 + `MultiThreadedExecutor(2)`；10 ms 看门狗，每次发布记 deadline = now + dt + 10 ms（抖动余量），超时未刷新发零速；第一拍 dt 改用 `period_s_=1/rate`。
+
+**验证**：`ctest` 10/10（新增 set_layer / dynamic_cell×2 / 隧道动态障碍 / 时钟 now 五组用例）；ASan+UBSan 10/10；`colcon build` 通过；
+随机压测 1000×2 与上一版**逐字节一致**（md5 相同）；WSL 里 rclpy↔rclcpp 发现不通（旧版节点同样收不到，环境问题），没跑成 smoke。
