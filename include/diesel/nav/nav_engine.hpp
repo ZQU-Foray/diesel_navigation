@@ -309,21 +309,18 @@ class NavEngine {
     /// @param margin 额外余量（米）。**0 = 只判"真压上"**，用于输出安全阀。
     bool footprint_blocked(const CostmapView& map, const Pose2& pose, double margin) const;
 
-    /// 按 (vx, omega) 从 pose 推演，返回**这一帧能安全走多远**（占 `collision_horizon_s` 的比例）。
+    /// 按实际指令矢量 (vx, vy, omega) 从 pose 推演，返回**这一帧能安全走多远**
+    /// （占 `collision_horizon_s` 的比例）。
     ///
     /// 1.0 = 整段弧都安全；0.0 = 一动就压墙（此时该停下让恢复行为接管）。
     /// 用比例而不是"几档速度"，是因为离散档会让车在 0.9 倍和 0.5 倍之间反复跳。
-    /// @note 只按前向 vx 推演；横向分量见 `arc_free_factor_full`（窄区接管专用）。
+    /// 推演必须用**实际指令方向**（车体系 vx/vy 按 omega 转到世界）：全向车斜着/横着走时
+    /// 只按前向 vx 推演，等于去看一个根本没在走的方向。2026-12-18 对照 Nav2 RPP（它按当前
+    /// 速度矢量做碰撞预演）查到的老问题：柱角 (2.2, 2.7) 一带斜穿时，前向推演先撞柱 →
+    /// 车被按在 factor 0.17 慢慢挪 → 每 2 s 停滞重规划 → 3 次耗尽。三轴预演后同一批
+    /// 6 个种子 ×1000 任务全部到达、0 撞墙/0 蹭墙（原来未见种子里 2 个失败）。
     double arc_free_factor(const CostmapView& map, const Pose2& pose,
                            const VelocityCommand& cmd) const;
-
-    /// 三轴预演（vx + vy + omega）：窄区接管专用。
-    ///
-    /// 为什么接管要用它：接管常需要「先横移对准轴线」，而 `arc_free_factor` 只算前向，
-    /// 会把横向修正一票否决——2026-12-10 实测 127 个任务因此卡在洞口前 0.88 m、反复超时。
-    /// 普通跟线仍用前向版：开环预测横向分量会在弯道把「本来能拐过去的角」误判成撞墙。
-    double arc_free_factor_full(const CostmapView& map, const Pose2& pose,
-                                const VelocityCommand& cmd) const;
 
     /// 本周期（`dt`）内按 1 cm 空间步长扫掠方壳，返回**能安全走完的比例**（0~1）。
     ///

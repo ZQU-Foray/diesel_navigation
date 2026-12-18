@@ -187,7 +187,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
         }
         // GateAlign 输出世界系；转车体系后再做三轴方壳预演。
         VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
-        double factor = arc_free_factor_full(safe_, pose, cmd);
+        double factor = arc_free_factor(safe_, pose, cmd);
         VelocityCommand chosen = cmd;
         if (factor <= 0.0) {
             // 退一步：先只横移（不前进）离开墙角，再不行只转向。
@@ -195,7 +195,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
             // 车卡在洞口前 0.88 m 反复超时（127 个任务）。
             VelocityCommand lateral = cmd;
             lateral.vx = 0.0;
-            const double lateral_factor = arc_free_factor_full(safe_, pose, lateral);
+            const double lateral_factor = arc_free_factor(safe_, pose, lateral);
             if (lateral_factor > 0.0) {
                 chosen = lateral;
                 factor = lateral_factor;
@@ -203,7 +203,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
                 VelocityCommand turn = cmd;
                 turn.vx = 0.0;
                 turn.vy = 0.0;
-                const double turn_factor = arc_free_factor_full(safe_, pose, turn);
+                const double turn_factor = arc_free_factor(safe_, pose, turn);
                 if (turn_factor > 0.0) {
                     chosen = turn;
                     factor = turn_factor;
@@ -271,7 +271,7 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
     gate_dir_ = dir;
 
     VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
-    const double factor = arc_free_factor_full(safe_, pose, cmd);
+    const double factor = arc_free_factor(safe_, pose, cmd);
     last_arc_factor_ = factor;
     if (factor <= 0.0) {
         *out = VelocityCommand{};
@@ -511,35 +511,6 @@ bool NavEngine::footprint_blocked(const CostmapView& map, const Pose2& pose, dou
 
 double NavEngine::arc_free_factor(const CostmapView& map, const Pose2& pose,
                                   const VelocityCommand& cmd) const {
-    const double horizon = options_.collision_horizon_s;
-    if (!(horizon > 0.0)) {
-        return 1.0;
-    }
-    const double step = std::max(0.02, options_.collision_step_s);
-    const int steps = std::max(1, static_cast<int>(std::ceil(horizon / step)));
-    Pose2 p = pose;
-    for (int i = 1; i <= steps; ++i) {
-        // 只按前向推演：这是开环预测，横向分量在弯道上会把「本来会拐过去的角」误判成撞墙。
-        // 2026-12-10 实测：把 vy 也算进来后，300 组到达率 77% → 68.7%、撞墙帧 898 → 8——
-        // 车提前停死，不是变安全。等预演能沿路径走之后再考虑横向分量。
-        p.yaw = normalize_angle(p.yaw + cmd.omega * step);
-        p.x += cmd.vx * std::cos(p.yaw) * step;
-        p.y += cmd.vx * std::sin(p.yaw) * step;
-        if (footprint_blocked(map, p)) {
-            const double free_ratio = static_cast<double>(i - 1) / static_cast<double>(steps);
-            // 只判"第一步就撞"：那种情况这一帧就该停，交给恢复行为。
-            // （原来还乘了 |vx|，速度一低就恒判死——车只要慢下来就再也走不动。）
-            if (free_ratio <= 0.0) {
-                return 0.0;
-            }
-            return free_ratio;
-        }
-    }
-    return 1.0;
-}
-
-double NavEngine::arc_free_factor_full(const CostmapView& map, const Pose2& pose,
-                                       const VelocityCommand& cmd) const {
     const double horizon = options_.collision_horizon_s;
     if (!(horizon > 0.0)) {
         return 1.0;

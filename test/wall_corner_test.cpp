@@ -106,6 +106,36 @@ int main() {
         check(engine.replan_count() == 0, "no replans");
     }
 
+    // 斜穿柱角（2026-12-18 换随机种子跑出来的；fuzz seed 1 task 173 / seed 3 task 337）：
+    // 路径是从当前位姿斜穿 (2.2, 2.7) 那个柱角——斜向是通的，但「只按前向 vx 的弧预演」
+    // 会去看 +x 方向先撞柱 → 车被按在 factor 0.17 慢慢挪 → 每 2 s 停滞重规划 → 3 次耗尽。
+    // 改成三轴预演（与 Nav2 RPP 的碰撞预演同口径）后 73 步到达、0 重规划。
+    {
+        diesel::nav::NavEngine engine(params.astar, params.pursuit);
+        engine.options() = params.engine;
+        engine.set_preferred_regions(regions);
+        diesel::nav::Pose2 pose{1.400, 5.200, 0.0};
+        diesel::nav::NavGoal goal;
+        goal.pose = diesel::nav::Pose2{4.550, 0.900, 0.0};
+        const diesel::nav::NavError plan = engine.set_goal(map, goal, pose);
+        check(plan == diesel::nav::NavError::kNone, "oblique corner: plan");
+        int steps = 0;
+        for (; plan == diesel::nav::NavError::kNone && steps < 400; ++steps) {
+            diesel::nav::VelocityCommand cmd{};
+            engine.step(map, pose, 0.05, &cmd);
+            if (engine.status() == diesel::nav::NavStatus::kReached ||
+                engine.status() == diesel::nav::NavStatus::kFailed) {
+                break;
+            }
+            pose = advance(pose, cmd, 0.05);
+        }
+        std::printf("oblique corner: reached=%d time=%.2fs replans=%d final=(%.2f, %.2f)\n",
+                    engine.status() == diesel::nav::NavStatus::kReached, steps * 0.05,
+                    engine.replan_count(), pose.x, pose.y);
+        check(engine.status() == diesel::nav::NavStatus::kReached, "oblique corner: reached");
+        check(engine.replan_count() == 0, "oblique corner: no replans");
+    }
+
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
         return 0;

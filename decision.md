@@ -832,3 +832,18 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 - 到点判定从「`reached(pose)` 就 `*out = 0`」改成：上一拍线速度 ≤ `max_accel*dt` 才报到达；否则按 `max_accel*dt` 把上一拍指令收一档（方向不变、omega=0，过安全阀），下一拍再判。默认配置到点前 0.375 m/s：原来 0.375→0 单帧（7.5 m/s² > 6），现在 0.375→0.075→0。
 - 用例 `test_reached_respects_accel_limit`：空地直行到点，每一步 |Δv| ≤ `max_accel*dt`；拿掉修复该用例失败（已验）。目标放 2.4 m（不是 3.4 m）是为了让 0.6 s 弧预演不撞地图边——那种削速度是安全阀的正确行为，不是限幅问题。
 - 压测：1000×2 仍 **1000/1000 到达、0 撞墙帧、0 蹭墙帧**；CSV 因多 1–2 步到达而变（任务 0：142→143 步、7.10→7.15 s）。ASan fuzz 跑 29 任务无 sanitizer 报错（ASan 太慢提前停；ASan ctest 10/10）。
+
+## 2026-12-18 · 对照 Nav2 再核查：弧预演必须按实际指令矢量推（斜穿柱角死锁）
+
+**Context**：用户「参考开源重新核查」。对照 Nav2 的几处口径（velocity_smoother / RPP collision detection / PoseProgressChecker / twist_mux timeout），并把随机压测换到 4 个没跑过的种子（1–4，各 1000 任务）——原来 2027/2028 两个种子没覆盖到的 2 个失败露出来了（seed1 task173、seed3 task337，均 `err=5` 重规划耗尽），都在 (1.94, 2.70)/(1.96, 2.72) 同一个柱角附近。
+
+**根因**：`arc_free_factor` 是「只按前向 vx」推的弧预演（2026-12-10 的权宜）。全向车斜着走时它去看 +x 方向：柱角 (2.2, 2.7) 一挡 → factor 0.17 → 车被按住慢慢挪 → 每 2 s 停滞重规划 → 3 次耗尽。实际指令方向（斜向）是通的（离线验：沿指令方向 1.6 m 全自由，+x 方向 0.26 m 就撞）。Nav2 RPP 的碰撞预演按当前速度矢量推进，没有「只看前向」的假设。
+
+**Decision**：`arc_free_factor` 改成三轴（vx/vy/omega）推演（原 `arc_free_factor_full`，窄区接管本来就在用），删掉前向版；采样（`collision_step_s=0.1`、`collision_horizon_s=0.6`）不变。
+
+**验证**：6 个种子 × 1000（1,2,3,4,2027,2028）**全部 1000/1000 到达、0 撞墙帧、0 蹭墙帧**，min_clear 0.025 与之前一致；两个失败任务回放 73 步到达、0 重规划。`wall_corner_test` 加固化回放「斜穿柱角」（旧口径下它真卡死，新口径 73 步/0 重规划）。ctest 10/10、ASan+UBSan 10/10、colcon、clang-format、Python 全过。
+
+**对照 Nav2 记录（未改）**：
+- `velocity_smoother` 默认 `max_accel=[2.5, 0, 3.2]`——**角速度也按 3.2 rad/s² 限幅**；我们控制器只限线速度（全向车 omega 恒 0，角速度只出现在窄区接管/差速/stanley；接管那一拍 omega 有阶跃）。P1，动它要重测接管时序。
+- `PoseProgressChecker` 是「位姿移动 ≥0.5 m / 10 s」；我们是「离目标比历史最近再近 0.05 m / 2 s」——对绕路/掉头更敏感（这次失败任务里正是每 2 s 触发一次）。P2，改会动行为基线。
+- 对齐的：`twist_mux` 的 0.5 s timeout ↔ 我们的看门狗（dt+20 ms）；碰撞检查 ↔ 弧预演 + `safety_clamp`；我们 `unknown` 比 Nav2 默认更保守（挡）。
