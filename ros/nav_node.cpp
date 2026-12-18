@@ -297,10 +297,10 @@ class NavNode : public rclcpp::Node {
         has_last_tick_ = true;
 
         // 位姿新鲜度：odom 断流就按零速走。否则会拿着冻结的位姿继续算指令，
-        // 速率限幅还会把它推到满速（2026-12-18 独立审计 · P0）。
+        // 速率限幅还会把它推到满速（2026-12-18 独立审计 · P0）。没目标时不告警（省得待机刷屏）。
         const double pose_age =
             has_pose_ ? std::chrono::duration<double>(now - last_odom_).count() : 0.0;
-        const bool pose_stale = has_pose_ && pose_age > kPoseTimeoutS;
+        const bool pose_stale = has_goal_ && has_pose_ && pose_age > kPoseTimeoutS;
         if (pose_stale) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
                                  "odom 已经 %.2f s 没更新（上限 %.2f s）：不闭环，按零速发",

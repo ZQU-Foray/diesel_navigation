@@ -823,3 +823,12 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 **验证**：`ctest` 10/10（新增 `astar.max_expansions` 接线用例、init 非有限几何用例；`max_expansions` 用例拿掉修复会失败，已验）、ASan+UBSan 10/10、`colcon build`、clang-format 23.1.5、1000×2 压测 md5 与上一版一致（预算/脱困改动在这批种子上未触发）。
 
 **未修（记录）**：到点 `reached()` 仍是直接零速（绕过 `max_accel` 限幅；舒适性 P1，改动会动到达判定与全量基线）；`stanley` 路径不读 `clearance_`/`lookahead_scale_`（默认关闭）；换图时的重规划仍同步在控制线程（看门狗兜底）。
+
+## 2026-12-18 · 再查（第三轮）：到点收速守住 `max_accel`（引擎级）
+
+**Context**：用户「再查」。上一轮独立审计留下的 P1「`reached()` 直接清零绕过 `max_accel`」这轮修了；其余未修项依旧记录。
+
+- `NavEngine::step` 拆成两步：`step()` 外层记录 `last_out_`（这一拍真正发出去的指令），`step_impl()` 是原体（`reset` / `set_goal` / `set_external_path` 都清 `last_out_`）。
+- 到点判定从「`reached(pose)` 就 `*out = 0`」改成：上一拍线速度 ≤ `max_accel*dt` 才报到达；否则按 `max_accel*dt` 把上一拍指令收一档（方向不变、omega=0，过安全阀），下一拍再判。默认配置到点前 0.375 m/s：原来 0.375→0 单帧（7.5 m/s² > 6），现在 0.375→0.075→0。
+- 用例 `test_reached_respects_accel_limit`：空地直行到点，每一步 |Δv| ≤ `max_accel*dt`；拿掉修复该用例失败（已验）。目标放 2.4 m（不是 3.4 m）是为了让 0.6 s 弧预演不撞地图边——那种削速度是安全阀的正确行为，不是限幅问题。
+- 压测：1000×2 仍 **1000/1000 到达、0 撞墙帧、0 蹭墙帧**；CSV 因多 1–2 步到达而变（任务 0：142→143 步、7.10→7.15 s）。ASan fuzz 跑 29 任务无 sanitizer 报错（ASan 太慢提前停；ASan ctest 10/10）。
