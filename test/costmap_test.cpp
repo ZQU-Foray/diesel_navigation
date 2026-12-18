@@ -417,6 +417,34 @@ void test_layer_write_after_obstacles_clears_stale_cells() {
     }
 }
 
+/// 整层批量写入：等价于逐格 set_cost，但只做一次快照。
+///
+/// 逐格 set_cost 每次都会复制整张图（O(N)），512×352 整图要 0.918 s——节点地图更新
+/// 会因此堵住控制循环 0.81–0.90 s（2026-12-15 review 实测）。
+void test_set_layer_bulk_write() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "set-layer: init");
+    std::vector<uint8_t> values(100u * 60u, diesel::nav::kCostFree);
+    values[static_cast<size_t>(30) * 100u + 20u] = diesel::nav::kCostLethal;
+    const uint64_t before = m.content_version();
+    m.set_layer(values);
+    check(m.content_version() != before, "set-layer: 版本要变");
+    check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "set-layer: 墙写进去了");
+    check(m.cost_at(0, 0) == diesel::nav::kCostFree, "set-layer: 其它格是自由的");
+
+    // 底图快照要跟着更新：之后 inflate 应从这层重算
+    m.inflate(0.10, 0.30, 3.0);
+    check(m.cost_at(21, 30) == diesel::nav::kCostLethal, "set-layer: 内切半径内膨胀成致死");
+
+    // 大小不对：什么都不改
+    std::vector<uint8_t> bad(10u, diesel::nav::kCostLethal);
+    const uint64_t before_bad = m.content_version();
+    m.set_layer(bad);
+    check(m.content_version() == before_bad, "set-layer: 大小不符被忽略");
+    check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "set-layer: 忽略后内容不变");
+}
+
 } // namespace
 
 int main() {
@@ -434,6 +462,7 @@ int main() {
     test_clear_obstacles_keeps_static_inflation();
     test_force_filled_map_clears_obstacles();
     test_layer_write_after_obstacles_clears_stale_cells();
+    test_set_layer_bulk_write();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

@@ -458,6 +458,18 @@ uint8_t Costmap::cost_at(int ix, int iy) const {
     return costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)];
 }
 
+void Costmap::set_layer(const std::vector<uint8_t>& values) {
+    if (width_ <= 0 || height_ <= 0 || values.size() != costs_.size()) {
+        return;
+    }
+    costs_ = values;
+    save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+    stamp_ns_ = now_ns();
+    ++content_version_;
+}
+
 void Costmap::force_cost(int ix, int iy, uint8_t cost) {
     if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
         return;

@@ -68,6 +68,7 @@ class NavNode : public rclcpp::Node {
             RCLCPP_FATAL(get_logger(), "%s", rate_error.c_str());
             throw std::runtime_error(rate_error);
         }
+        period_s_ = 1.0 / rate;
 
         // 参数：命令行给了 YAML 就以文件为准，否则用编译期默认值。
         NavParams loaded{};
@@ -120,7 +121,7 @@ class NavNode : public rclcpp::Node {
             "goal_pose", 1,
             [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { on_goal(*msg); });
 
-        const auto period = std::chrono::duration<double>(1.0 / rate);
+        const auto period = std::chrono::duration<double>(period_s_);
         timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
                                    [this]() { on_timer(); });
     }
@@ -135,6 +136,8 @@ class NavNode : public rclcpp::Node {
             RCLCPP_ERROR(get_logger(), "地图初始化失败：%s", error.c_str());
             return;
         }
+        std::vector<uint8_t> values(static_cast<size_t>(info.width) *
+                                    static_cast<size_t>(info.height));
         for (int y = 0; y < static_cast<int>(info.height); ++y) {
             for (int x = 0; x < static_cast<int>(info.width); ++x) {
                 const int8_t value = msg.data[static_cast<size_t>(y) * info.width + x];
@@ -144,9 +147,14 @@ class NavNode : public rclcpp::Node {
                 } else if (value >= 65) {
                     cost = kCostLethal;
                 }
-                map_.set_cost(x, y, cost);
+                values[static_cast<size_t>(y) * static_cast<size_t>(info.width) +
+                       static_cast<size_t>(x)] = cost;
             }
         }
+        // 批量写入：逐格 set_cost 每次都要复制整张图（O(N)），512×352 整图要 ~0.9 s，
+        // 会把 20 Hz 控制循环堵住、上一帧 cmd_vel 超出安全阀的检查窗口
+        // （2026-12-15 review 实测发布间隔 0.81–0.90 s）。
+        map_.set_layer(values);
         has_map_ = true;
         RCLCPP_INFO(get_logger(), "地图就绪：%d x %d，%.3f m/格", map_.width(), map_.height(),
                     map_.resolution());
@@ -222,7 +230,7 @@ class NavNode : public rclcpp::Node {
         // 后面 150 ms 完全没检查，隔离回放里 4 条路有 2 条因此压上墙
         // （2026-12-11 review P1）。
         const auto now = std::chrono::steady_clock::now();
-        double dt = kPeriod;
+        double dt = period_s_; // 第一拍没有"上一拍"可量，用配置周期（不是写死的 0.05）
         if (has_last_tick_) {
             const double measured = std::chrono::duration<double>(now - last_tick_).count();
             // 上限 = 安全阀的检查窗口：再长说明这一拍被规划或别的东西卡住了，
@@ -269,7 +277,8 @@ class NavNode : public rclcpp::Node {
         cmd_pub_->publish(cmd);
     }
 
-    static constexpr double kPeriod = 0.05; ///< `control_rate` 的标称周期；实际 dt 以实测为准
+    /// `control_rate` 的配置周期（秒）= 1 / rate。第一拍 dt 用它；之后用实测。
+    double period_s_{0.05};
 
     /// 上一拍的时间戳：`step()` 的 dt 用它算，不再假设定时器准。
     std::chrono::steady_clock::time_point last_tick_{};

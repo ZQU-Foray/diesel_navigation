@@ -103,6 +103,15 @@ class Costmap : public CostmapView {
     /// 直接改写某一格（测试与装配用）。**会先还原膨胀前快照**——用于"层写入"。
     void set_cost(int ix, int iy, uint8_t cost);
 
+    /// 整层批量写入：用 `values`（行优先，`iy * width + ix`）替换当前内容。
+    ///
+    /// 语义等价于「init 之后逐格 `set_cost`」，但只做**一次**快照。
+    /// 逐格 `set_cost` 每次都会复制整张图（`restore_base` + `save_base`，O(N)），
+    /// 512×352 整图要 ~0.9 s（2026-12-15 review 实测节点发布间隔 0.81–0.90 s，
+    /// 本机复现 0.918 s），会把控制循环堵住、上一帧 `cmd_vel` 超出安全阀检查窗口。
+    /// `values.size()` 必须等于 `width() * height()`，否则不做任何改动。
+    void set_layer(const std::vector<uint8_t>& values);
+
     /// 直接覆盖某一格，**同时改快照**（不还原膨胀）。
     /// 用于"在已经膨胀好的图上挖一个洞"：起终点兜底、临时放行等。
     /// @warning 用 `set_cost()` 做这件事会把整张图的膨胀抹掉（2026-11-07 踩过）。
