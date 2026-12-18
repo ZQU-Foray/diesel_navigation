@@ -178,10 +178,18 @@ class NavEngine {
     /// 引擎会在安全层**膨胀之后**再把区域刷回来，否则膨胀会把隧道口糊死。
     void set_preferred_regions(const std::vector<RectRegion>& regions) {
         preferred_regions_ = regions;
-        // 区域变了 = 派生图（safe_，以及规划时的开洞）已经过期。
-        // 把版本号归零让下一个 step 重建，否则换了区域仍沿用旧的 safe_
-        // （nav_node 只在启动时调一次，现在不受影响；但这是公开接口，别留坑）。
-        safe_version_ = 0;
+        // 区域变了 = 派生图（`safe_`）过期。**别拿版本号 0 当哨兵**：
+        // 按接口约定 `content_version() == 0` 是合法返回值（"无版本信息"），
+        // 那样 `safe_version_` 被清成 0 之后永远等于地图版本、永远不会重建
+        // （2026-12-15 review P0）。用独立的 `safe_invalid_`。
+        safe_invalid_ = true;
+        // 正在进行的窄区接管也要作废：区域撤了还按旧的对准轴线走，
+        // 车会继续往墙里开直到接管超时（review 实测握手期间撤销重叠 24 帧）。
+        if (gate_active_) {
+            gate_active_ = false;
+            controller_.reset();
+        }
+        gate_abandoned_ = false;
     }
     const std::vector<RectRegion>& preferred_regions() const {
         return preferred_regions_;
@@ -368,6 +376,9 @@ class NavEngine {
     /// 只比宽高会漏掉「同尺寸、内容变了」的更新；只看 `stamp_ns()` 会漏掉就地 `set_cost()` 写入
     /// （2026-12-11 / 12-12 两次 review 的 P0）。
     uint64_t safe_version_{0};
+    /// `safe_` **必须重建**（区域表改了 / reset 之后）。和版本号分开：
+    /// `content_version() == 0` 是接口允许的合法值（"无版本信息"），不能当"失效"用。
+    bool safe_invalid_{true};
     /// 诊断计数：输出安全阀削过几帧（含削到零速）。
     int safety_clamps_{0};
     /// 诊断计数：宽档能走、但窄档明显更短而降档的次数。

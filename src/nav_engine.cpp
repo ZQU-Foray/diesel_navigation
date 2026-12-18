@@ -714,6 +714,7 @@ void NavEngine::reset() {
     margin_downgrades_ = 0;
     gate_oblique_retries_ = 0;
     safe_version_ = 0;
+    safe_invalid_ = true;
 }
 
 void NavEngine::set_external_path(const Path& path) {
@@ -807,6 +808,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
 
     build_safe_map(map, plan_inflate);
     safe_version_ = map.content_version();
+    safe_invalid_ = false;
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     // 规划与执行用同一把尺子：方壳半宽 + 当前生效的余量。
     // 两段式：先按较大的 `footprint_margin_strict` 找路（离凸角远一点），
@@ -911,6 +913,7 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
     build_safe_map(map, plan_inflate);
     safe_version_ = map.content_version();
+    safe_invalid_ = false;
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
     error = attempt(base_margin, out);
@@ -1028,11 +1031,12 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
     //      沿用旧 `safe_` 等于对障碍视而不见——2026-12-11 / 12-12 两次 review 实测分别重叠 7 / 17
     //      帧。
     const uint64_t map_version = map.content_version();
-    if (safe_.width() != map.width() || safe_.height() != map.height() ||
+    if (safe_invalid_ || safe_.width() != map.width() || safe_.height() != map.height() ||
         safe_version_ != map_version) {
         const bool use_footprint = options_.footprint_half_width > 0.0;
         build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
         safe_version_ = map_version;
+        safe_invalid_ = false;
     }
 
     // 1.3) 窄区接管：路径要穿隧道时，在洞口前对准、直进。

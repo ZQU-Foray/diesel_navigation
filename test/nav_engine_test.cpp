@@ -923,6 +923,149 @@ void test_copied_maps_get_distinct_versions() {
     check(worst_x < 1.57, "copy: 副本里新加的墙把人挡住了");
 }
 
+/// `content_version()` 返回 0 的视图（接口约定 0 = "无版本信息"，是合法返回值）。
+class ZeroVersionMap : public diesel::nav::Costmap {
+  public:
+    uint64_t content_version() const override {
+        return 0;
+    }
+};
+
+ZeroVersionMap make_zero_version_open_map() {
+    ZeroVersionMap map;
+    std::string error;
+    map.init(kW, kH, kRes, diesel::nav::Vec2{0.0, 0.0}, &error);
+    for (int iy = 0; iy < kH; ++iy) {
+        for (int ix = 0; ix < kW; ++ix) {
+            map.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    return map;
+}
+
+/// 车壳（593 mm 方壳）有没有压到致死格——只判"真压上"，不带余量。
+int hull_hits_on(const diesel::nav::CostmapView& map, const diesel::nav::Pose2& pose) {
+    const double half = 0.2965;
+    const double cy = std::cos(pose.yaw);
+    const double sy = std::sin(pose.yaw);
+    int hits = 0;
+    for (int gy = 0; gy < map.height(); ++gy) {
+        for (int gx = 0; gx < map.width(); ++gx) {
+            if (map.cost_at(gx, gy) != diesel::nav::kCostLethal) {
+                continue;
+            }
+            diesel::nav::Vec2 c{};
+            if (!map.grid_to_world(gx, gy, &c)) {
+                continue;
+            }
+            const double ddx = c.x - pose.x;
+            const double ddy = c.y - pose.y;
+            const double lx = cy * ddx + sy * ddy;
+            const double ly = -sy * ddx + cy * ddy;
+            if (std::fabs(lx) <= half && std::fabs(ly) <= half) {
+                ++hits;
+            }
+        }
+    }
+    return hits;
+}
+
+/// 撤销区域表后，返回 0（"无版本信息"）的地图也必须重建安全图（2026-12-15 review P0）。
+///
+/// `safe_version_ = 0` 当哨兵会和合法版本 0 撞上：视图一直返回 0 → 永远判成"没变"，
+/// 旧的开洞图继续生效，车直接穿过已经撤销的隧道。
+void test_revoke_regions_before_takeover_zero_version() {
+    ZeroVersionMap map = make_zero_version_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.50, 2.55, 0.0};
+    goal.xy_tolerance = 0.20;
+    diesel::nav::Pose2 pose{0.50, 2.70, 0.0};
+    check(engine.set_goal(map, goal, pose) == diesel::nav::NavError::kNone,
+          "revoke(zero): plan ok");
+
+    engine.set_preferred_regions({}); // 规划后、接管前撤销
+    int hits = 0;
+    for (int i = 0; i < 1500; ++i) {
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        if (engine.status() == diesel::nav::NavStatus::kFailed) {
+            break;
+        }
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+        hits += hull_hits_on(map, pose);
+        if (engine.status() == diesel::nav::NavStatus::kReached) {
+            break;
+        }
+    }
+    check(hits == 0, "revoke(zero): 撤销区域后车壳不压墙");
+}
+
+/// 窄区接管进行中撤销区域表：接管必须立刻作废，不能按旧轴线继续往墙里开（2026-12-15 review P0）。
+void test_revoke_regions_during_gate_takeover() {
+    diesel::nav::Costmap map = make_open_map();
+    for (int ix = 40; ix <= 52; ++ix) {
+        for (int iy = 0; iy < kH; ++iy) {
+            map.set_cost(ix, iy, diesel::nav::kCostLethal);
+        }
+    }
+    diesel::nav::RectRegion tunnel;
+    tunnel.force_open = true;
+    tunnel.x0 = 1.90;
+    tunnel.y0 = 1.90;
+    tunnel.x1 = 2.70;
+    tunnel.y1 = 3.20;
+
+    diesel::nav::NavEngine engine;
+    engine.options().gate_align = true;
+    engine.set_preferred_regions(std::vector<diesel::nav::RectRegion>{tunnel});
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.50, 2.55, 0.0};
+    goal.xy_tolerance = 0.20;
+    diesel::nav::Pose2 pose{0.50, 2.70, 0.0};
+    check(engine.set_goal(map, goal, pose) == diesel::nav::NavError::kNone,
+          "revoke(gate): plan ok");
+
+    bool revoked = false;
+    int hits = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (!revoked && engine.gate_active()) {
+            engine.set_preferred_regions({});
+            revoked = true;
+        }
+        diesel::nav::VelocityCommand cmd{};
+        engine.step(map, pose, kDt, &cmd);
+        if (engine.status() == diesel::nav::NavStatus::kFailed) {
+            break;
+        }
+        pose.x += cmd.vx * kDt;
+        pose.y += cmd.vy * kDt;
+        pose.yaw += cmd.omega * kDt;
+        hits += hull_hits_on(map, pose);
+        if (engine.status() == diesel::nav::NavStatus::kReached) {
+            break;
+        }
+    }
+    check(revoked, "revoke(gate): 撤销前应该已经接管");
+    check(hits == 0, "revoke(gate): 接管中撤销区域，车壳不压墙");
+}
+
 } // namespace
 
 int main() {
@@ -950,6 +1093,8 @@ int main() {
     test_origin_change_rebuilds_derived_maps();
     test_unknown_blocks_hull();
     test_copied_maps_get_distinct_versions();
+    test_revoke_regions_before_takeover_zero_version();
+    test_revoke_regions_during_gate_takeover();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");
