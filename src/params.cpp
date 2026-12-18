@@ -323,6 +323,9 @@ bool validate_params(const NavParams& params, std::string* error) {
     if (!(params.engine.margin_prefer_gain >= 0.0)) {
         return bad("engine.margin_prefer_gain 不能为负（0 = 谁短选谁）");
     }
+    if (!(params.engine.safety_margin >= 0.0)) {
+        return bad("engine.safety_margin 不能为负（安全阀的余量只加不减）");
+    }
     if (!(params.engine.collision_horizon_s >= 0.0)) {
         return bad("engine.collision_horizon_s 不能为负");
     }
@@ -505,6 +508,15 @@ bool validate_control_rate(double rate_hz, std::string* error) {
                      std::to_string(kSafetyCheckHorizonS) + " s 的运动。周期必须 ≤ " +
                      std::to_string(kSafetyCheckHorizonS) + " s（control_rate ≥ " +
                      std::to_string(kMinControlRateHz) + " Hz）；收到的是 " +
+                     std::to_string(rate_hz) + " Hz";
+        }
+        return false;
+    }
+    if (rate_hz > kMaxControlRateHz) {
+        if (error != nullptr) {
+            *error = "control_rate 太高：节点把小于 0.01 s 的周期按 0.01 s 记（dt 下限），"
+                     "超过 " +
+                     std::to_string(kMaxControlRateHz) + " Hz 后量到的时间会失准；收到的是 " +
                      std::to_string(rate_hz) + " Hz";
         }
         return false;

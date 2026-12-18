@@ -793,3 +793,16 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 
 **验证**：`ctest` 10/10（新增 set_layer / dynamic_cell×2 / 隧道动态障碍 / 时钟 now 五组用例）；ASan+UBSan 10/10；`colcon build` 通过；
 随机压测 1000×2 与上一版**逐字节一致**（md5 相同）；WSL 里 rclpy↔rclcpp 发现不通（旧版节点同样收不到，环境问题），没跑成 smoke。
+
+## 2026-12-18 · 再核查：`content_version()==0` 每步重建；control_rate 范围；看门狗文档
+
+**Context**：用户要求「再核查 nav 仓」；自己负责的仓、发现问题就修、不发 PR 评论。
+
+**发现并修**：
+
+- **P0：`content_version() == 0` 的视图永远用旧安全图**。`step()` 是 `safe_version_ != map_version` 才重建，而接口约定 0 = "没有版本信息"（`costmap_view.hpp`：调用方按"可能变了"处理）。0 == 0 → 安全图停在第一版；视图内容原地改了（加墙）车照样开过去。现在 `map_version == 0` 一律重建。用例 `test_zero_version_view_sees_inplace_update`：0 版本视图 + 原地加墙 → 车必须被挡住（把修复拿掉该用例失败，已验）。
+- **P1：`control_rate` 只钉了下界**：`on_timer` 的 dt 下限是 0.01 s（100 Hz），再快量到的时间会失真（控制器加速度限幅按 `max_accel*dt` 算，会放大）。新增 `kMaxControlRateHz = 100`，`validate_control_rate` 拒绝 >100，README 写清 2–100 Hz。
+- **P2**：`engine.safety_margin` 没校验，负数会把车壳判小（安全阀看不见墙）→ `validate_params` 拒绝负数，加用例。
+- README 补看门狗说明（主循环被规划堵住时，独立线程看门狗最迟 `dt + 10 ms` 归零 `cmd_vel`）。
+
+**验证**：`ctest` 10/10（新增 2 个用例）、ASan+UBSan 10/10、`colcon build` 通过、clang-format 23.1.5 干净、1000×2 随机压测与上一版逐字节一致。

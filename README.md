@@ -169,10 +169,13 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 | 发布 | `cmd_vel` | `geometry_msgs/Twist`（`vx`/`vy`/`omega`） |
 
 参数：`params_file`、`robot_file`、`regions_file`、`control_rate`（默认 20 Hz）。
-**`control_rate` 必须 ≥ 2 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.cpp` 里 `dt` 的上限），
+**`control_rate` 必须在 2–100 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.cpp` 里 `dt` 的上限），
 而一条速度指令在下一拍之前一直有效。周期比这个窗口长，多出来的那段就没人看过——
-2026-12-15 review 实测 1 Hz 时车在 0.876 s 压上侧墙（22 帧接触）。节点会在启动时拒绝 `control_rate < 2`。
-主循环被规划/地图更新拖慢到超过 0.50 s 时会打 `WARN`（那一拍多出来的时间同样没有检查）。
+2026-12-15 review 实测 1 Hz 时车在 0.876 s 压上侧墙（22 帧接触）。节点会在启动时拒绝范围外的值
+（`< 2 Hz`：周期超过检查窗口；`> 100 Hz`：量到的周期会被 `dt` 下限 0.01 s 拉长）。
+**看门狗**：主线程被规划（0.3–0.95 s）等同步任务堵住时，独立线程上的看门狗最迟在
+`dt + 10 ms` 后把 `cmd_vel` 归零（10 ms 是抖动余量；`dt` 就是这一拍安全阀按它检查的那段）。
+主循环被拖慢到超过 0.50 s 时仍会打 `WARN` 记录这一拍。
 
 ```bash
 source /opt/ros/humble/setup.bash && colcon build

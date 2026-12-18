@@ -71,8 +71,16 @@ constexpr double kSafetyCheckHorizonS = 0.50;
 /// 支持的最低控制频率（Hz）= 1 / `kSafetyCheckHorizonS` = 2 Hz。
 constexpr double kMinControlRateHz = 1.0 / kSafetyCheckHorizonS;
 
-/// 控制周期（Hz）是否在支持范围。
-/// 拒绝「周期 > 安全阀检查窗口」的配置（那段时间没人看过）。
+/// 支持的最高控制频率（Hz）。
+///
+/// 节点量到的周期小于 0.01 s 时会按 0.01 s 记（`dt` 的下限），引擎这边看到的时间
+/// 就比真实长：安全阀多查了一点（保守），但控制器的加速度限幅按 `max_accel * dt` 算，
+/// 会按超出比例放大（20→100 Hz 时 dt 0.05→0.01 还准，100 Hz 以上就开始变大）。
+/// 2026-12-15 review 要求「明确并落实支持的控制周期」，所以把上界也钉死为 100 Hz。
+constexpr double kMaxControlRateHz = 100.0;
+
+/// 控制周期（Hz）是否在支持范围 `[kMinControlRateHz, kMaxControlRateHz]`。
+/// 拒绝「周期 > 安全阀检查窗口」的配置（那段时间没人看过）与过高的频率（`dt` 下限会失真）。
 bool validate_control_rate(double rate_hz, std::string* error);
 
 } // namespace nav

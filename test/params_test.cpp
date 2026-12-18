@@ -195,9 +195,24 @@ void test_control_rate_bounds() {
     check(!diesel::nav::validate_control_rate(0.0, &error), "0 Hz rejected");
     check(!diesel::nav::validate_control_rate(-5.0, &error), "negative rejected");
     check(!diesel::nav::validate_control_rate(std::nan(""), &error), "NaN rejected");
+    // 支持范围上界 100 Hz（节点里 dt 的下限 0.01 s；再快量到的时间就失真了）
+    check(diesel::nav::validate_control_rate(100.0, &error), "100 Hz accepted");
+    check(!diesel::nav::validate_control_rate(101.0, &error), "101 Hz rejected");
+    check(!diesel::nav::validate_control_rate(1e8, &error), "absurd high rate rejected");
+    check(contains(error, "control_rate"), "high-rate error names control_rate");
     // 常量自洽：窗口 0.5 s → 最低 2 Hz
     check(diesel::nav::kMinControlRateHz * diesel::nav::kSafetyCheckHorizonS == 1.0,
           "horizon == 1 / min rate");
+}
+
+/// 安全阀的余量只能是 0 或正数：负数会把车壳判小（方壳半宽变小）→ 安全阀反而看不见墙。
+void test_validate_params_rejects_negative_safety_margin() {
+    std::string error;
+    diesel::nav::NavParams params;
+    check(diesel::nav::validate_params(params, &error), "default params are valid");
+    params.engine.safety_margin = -0.01;
+    check(!diesel::nav::validate_params(params, &error), "negative safety_margin rejected");
+    check(contains(error, "safety_margin"), "error names safety_margin");
 }
 
 } // namespace
@@ -215,6 +230,7 @@ int main() {
     test_missing_file_is_error();
     test_repo_config_files_load();
     test_control_rate_bounds();
+    test_validate_params_rejects_negative_safety_margin();
 
     if (g_failures != 0) {
         std::printf("%d test(s) failed\n", g_failures);
