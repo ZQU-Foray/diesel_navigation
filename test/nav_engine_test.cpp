@@ -1048,6 +1048,28 @@ void test_zero_version_view_sees_inplace_update() {
     check(pose.x < wall_x - 0.15, "zero-version: 就地加的墙把人挡住了");
 }
 
+/// `astar.max_expansions` 这个预算旋钮必须真的生效。
+///
+/// `plan_once` 原来用默认构造的 `PlanningOptions options;`（max_expansions=120000），
+/// 配置/参数里写的 200000 从来没被传下去——调小想限制重规划阻塞也没用（2026-12-18 独立审计）。
+void test_planner_budget_comes_from_params() {
+    diesel::nav::Costmap map = make_open_map();
+    diesel::nav::AstarParams tiny;
+    tiny.max_expansions = 1; // 只许展开 1 个节点：2.9 m 的路必然找不到
+    diesel::nav::NavEngine limited{tiny, diesel::nav::PursuitParams{}};
+    diesel::nav::NavGoal goal;
+    goal.pose = diesel::nav::Pose2{3.40, 1.50, 0.0};
+    const diesel::nav::NavError err =
+        limited.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0});
+    check(err == diesel::nav::NavError::kNoPath,
+          "budget: astar.max_expansions=1 必须让规划失败（预算要真的传下去）");
+    // 同一张图用默认预算能过，证明失败不是图/目标的问题
+    diesel::nav::NavEngine normal;
+    check(normal.set_goal(map, goal, diesel::nav::Pose2{0.50, 1.50, 0.0}) ==
+              diesel::nav::NavError::kNone,
+          "budget: 默认预算能规划出来");
+}
+
 /// 窄区接管进行中撤销区域表：接管必须立刻作废，不能按旧轴线继续往墙里开（2026-12-15 review P0）。
 void test_revoke_regions_during_gate_takeover() {
     diesel::nav::Costmap map = make_open_map();
@@ -1160,6 +1182,7 @@ int main() {
     test_copied_maps_get_distinct_versions();
     test_revoke_regions_before_takeover_zero_version();
     test_zero_version_view_sees_inplace_update();
+    test_planner_budget_comes_from_params();
     test_revoke_regions_during_gate_takeover();
     test_tunnel_region_keeps_dynamic_obstacles();
 

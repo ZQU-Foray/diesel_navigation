@@ -608,7 +608,9 @@ void NavEngine::safety_clamp(const CostmapView& map, const Pose2& pose, double d
     while (margin > 0.0 && footprint_blocked(map, pose, margin)) {
         margin = std::max(0.0, margin - 0.01);
     }
-    const double f = swept_free_fraction(map, pose, dt, *cmd, margin);
+    // 扫的窗口 = 本拍 dt + 调用方给的余量（看门狗保证指令最迟活到那个时刻，见 Options 注释）。
+    const double sweep_dt = dt + std::max(0.0, options_.safety_window_extra_s);
+    const double f = swept_free_fraction(map, pose, sweep_dt, *cmd, margin);
     if (f >= 1.0) {
         return;
     }
@@ -643,7 +645,7 @@ void NavEngine::safety_clamp(const CostmapView& map, const Pose2& pose, double d
         if (candidate.vx == 0.0 && candidate.vy == 0.0 && candidate.omega == 0.0) {
             continue;
         }
-        const double cf = swept_free_fraction(map, pose, dt, candidate, margin);
+        const double cf = swept_free_fraction(map, pose, sweep_dt, candidate, margin);
         if (cf > best_f) {
             best_f = cf;
             best = candidate;
@@ -816,6 +818,9 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     const double base_margin = std::max(0.0, options_.footprint_margin);
     const double strict_margin = options_.footprint_margin_strict;
     PlanningOptions options;
+    // `astar.max_expansions`（配置/参数）要真的生效：`PlanningOptions` 自带默认 120000，
+    // 不灌进去的话配置无论写多少都走默认值（2026-12-18 独立审计：200000 的配置一直是死的）。
+    options.max_expansions = planner_params_.max_expansions;
     planner_.set_footprint_yaw(pose.yaw);
     auto attempt = [&](double margin, Path* path) {
         planner_.set_footprint_half_width(use_footprint ? options_.footprint_half_width + margin
@@ -1140,7 +1145,9 @@ NavError NavEngine::step(const CostmapView& map, const Pose2& pose, double dt,
                 const double angle = 2.0 * 3.14159265358979323846 * static_cast<double>(k) / 8.0;
                 const Vec2 dir{std::cos(angle), std::sin(angle)};
                 const Vec2 ahead{here.x + dir.x * probe, here.y + dir.y * probe};
-                if (!segment_clear(map, here, ahead)) {
+                // 用 safe_：隧道（force_open）里原始图上那一带还是墙，拿 map 判会 8 个方向全死
+                // （2026-12-18 独立审计：隧道内脱困直接卡死，不是撞）。
+                if (!segment_clear(safe_, here, ahead)) {
                     continue;
                 }
                 const double clear = local_clearance(safe_, ahead);
