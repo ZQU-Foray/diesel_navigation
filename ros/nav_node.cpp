@@ -46,6 +46,7 @@
 #include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
 
+#include "diesel/nav/command_guard.hpp"
 #include "diesel/nav/costmap.hpp"
 #include "diesel/nav/nav_engine.hpp"
 #include "diesel/nav/params.hpp"
@@ -71,6 +72,7 @@ class NavNode : public rclcpp::Node {
             throw std::runtime_error(rate_error);
         }
         period_s_ = 1.0 / rate;
+        command_guard_.configure({kPoseTimeoutS, kCommandSlackS});
         // 看门狗跑在另一个回调组 / 另一个线程上：主循环被规划（0.3–0.95 s）或地图更新堵住时，
         // 它照样能把 cmd_vel 归零，保证指令不会活过安全阀检查过的窗口。
         control_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -210,7 +212,10 @@ class NavNode : public rclcpp::Node {
         pose_.y = p.y;
         // yaw（绕 z 轴）
         pose_.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-        last_odom_ = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(cmd_mutex_);
+            command_guard_.on_odom(steady_now_ns());
+        }
         // 目标比第一帧位姿先到：on_goal/on_map 都会因为"还缺位姿"跳过规划，这里补一次。
         // 不补的话引擎一直停在 kIdle，step() 只会回 kInvalidInput，车永远不动
         // （map 是 transient_local 只来一次，也不会再触发 on_map 的补规划）。
@@ -298,9 +303,17 @@ class NavNode : public rclcpp::Node {
 
         // 位姿新鲜度：odom 断流就按零速走。否则会拿着冻结的位姿继续算指令，
         // 速率限幅还会把它推到满速（2026-12-18 独立审计 · P0）。没目标时不告警（省得待机刷屏）。
-        const double pose_age =
-            has_pose_ ? std::chrono::duration<double>(now - last_odom_).count() : 0.0;
-        const bool pose_stale = has_goal_ && has_pose_ && pose_age > kPoseTimeoutS;
+        // 真正的断流归零在看门狗里（`on_watchdog` → `CommandGuard::poll`），这里只是
+        // 不让主循环再拿旧位姿算指令——只看这条会受控制周期限制（2026-12-18 review P1）。
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        double pose_age = 0.0;
+        bool pose_stale = false;
+        {
+            std::lock_guard<std::mutex> lock(cmd_mutex_);
+            pose_age = command_guard_.pose_age_s(now_ns);
+            pose_stale = has_goal_ && has_pose_ && command_guard_.pose_stale(now_ns);
+        }
         if (pose_stale) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
                                  "odom 已经 %.2f s 没更新（上限 %.2f s）：不闭环，按零速发",
@@ -357,30 +370,33 @@ class NavNode : public rclcpp::Node {
     /// 发布本拍指令，并记下"最迟什么时候必须被刷新"。
     void publish_cmd(const geometry_msgs::msg::Twist& cmd, double dt) {
         const int64_t now = steady_now_ns();
+        const bool nonzero = cmd.linear.x != 0.0 || cmd.linear.y != 0.0 || cmd.angular.z != 0.0;
         std::lock_guard<std::mutex> lock(cmd_mutex_);
-        publish_deadline_ns_ = now + static_cast<int64_t>((dt + kCommandSlackS) * 1e9);
-        last_cmd_nonzero_ = cmd.linear.x != 0.0 || cmd.linear.y != 0.0 || cmd.angular.z != 0.0;
+        command_guard_.on_publish(now, dt, nonzero);
         cmd_pub_->publish(cmd);
     }
 
-    /// 看门狗（另一个线程）：主循环超过 `dt + 余量` 没刷新指令 → 把 `cmd_vel` 归零。
-    ///
-    /// 2026-12-15 review P0 的延续：同步长任务（规划 0.3–0.95 s、地图更新——现已压到 ~0）
-    /// 会把定时器堵住，上一帧指令在没有任何检查的情况下一直生效。
+    /// 看门狗（另一个线程）：
+    /// 1. 主循环超过 `dt + 余量` 没刷新指令 → 把 `cmd_vel` 归零（2026-12-15 review P0）；
+    /// 2. odom 断流超过 250 ms → **立刻**归零，不等下一拍（2026-12-18 review P1：
+    ///    原来断流判断只在 `on_timer` 里，最低 2 Hz 时实测 548–581 ms 才归零）。
     void on_watchdog() {
         const int64_t now = steady_now_ns();
         std::lock_guard<std::mutex> lock(cmd_mutex_);
-        if (publish_deadline_ns_ == 0 || now <= publish_deadline_ns_) {
+        const CommandGuard::Trigger trigger = command_guard_.poll(now);
+        if (trigger == CommandGuard::Trigger::kNone) {
             return;
         }
-        publish_deadline_ns_ = 0; // 已归零，等主循环下一次发布
-        if (!last_cmd_nonzero_) {
-            return;
-        }
-        last_cmd_nonzero_ = false;
         geometry_msgs::msg::Twist zero{};
         cmd_pub_->publish(zero);
-        RCLCPP_WARN(get_logger(), "主循环超过安全阀检查窗口没有刷新指令：看门狗把 cmd_vel 归零");
+        if (trigger == CommandGuard::Trigger::kPoseTimeout) {
+            RCLCPP_WARN(get_logger(),
+                        "odom 超过 %.2f s 没更新：看门狗把 cmd_vel 归零（不等控制周期）",
+                        kPoseTimeoutS);
+        } else {
+            RCLCPP_WARN(get_logger(),
+                        "主循环超过安全阀检查窗口没有刷新指令：看门狗把 cmd_vel 归零");
+        }
     }
 
     /// `control_rate` 的配置周期（秒）= 1 / rate。第一拍 dt 用它；之后用实测。
@@ -405,8 +421,6 @@ class NavNode : public rclcpp::Node {
     std::vector<uint8_t> last_map_values_;
     NavGoal goal_;
     Pose2 pose_{};
-    /// 最近一帧 odom 的到达时刻（单调时钟）。`on_timer` 用它判位姿新鲜度。
-    std::chrono::steady_clock::time_point last_odom_{};
     bool has_map_{false};
     bool has_pose_{false};
     bool has_goal_{false};
@@ -420,10 +434,10 @@ class NavNode : public rclcpp::Node {
     rclcpp::CallbackGroup::SharedPtr control_group_;
     rclcpp::CallbackGroup::SharedPtr watchdog_group_;
     rclcpp::TimerBase::SharedPtr watchdog_timer_;
-    /// 看门狗共享状态：最近一次发布是什么时候算的、最迟什么时候必须刷新。
+    /// 看门狗共享状态（`CommandGuard`：最近 odom 时刻 / 指令刷新期限 / 是否非零）。
+    /// 主线程与看门狗线程都会读写，统一由 `cmd_mutex_` 保护。
     std::mutex cmd_mutex_;
-    int64_t publish_deadline_ns_{0};
-    bool last_cmd_nonzero_{false};
+    CommandGuard command_guard_;
 };
 
 } // namespace nav

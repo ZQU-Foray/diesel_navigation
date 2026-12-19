@@ -132,6 +132,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME gate_align_test COMMAND gate_align_test)
 
+add_executable(command_guard_test test/command_guard_test.cpp)
+target_link_libraries(command_guard_test PRIVATE diesel_navigation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(command_guard_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME command_guard_test COMMAND command_guard_test)
+
 # ---- 窄区对准的离线压测（真 PGM + 场景表）----
 add_executable(nav_align_fuzz apps/nav_align_fuzz.cpp)
 target_link_libraries(nav_align_fuzz PRIVATE diesel_navigation)

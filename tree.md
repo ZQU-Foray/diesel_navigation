@@ -39,7 +39,8 @@
 │   ├── nav_engine.hpp       导航主循环：规划 → 跟踪 → 判到达 → 重规划；窄区接管
 │   ├── gate_align.hpp       两段式进窄区对准（对准段 + 进洞段）
 │   ├── params.hpp           参数集合 + 扁平 YAML 两级加载 + 合法性检查
-│   └── regions.hpp          区域表：隧道 / 偏好走廊（可覆盖原图致死格）
+│   ├── regions.hpp          区域表：隧道 / 偏好走廊（可覆盖原图致死格）
+│   └── command_guard.hpp    指令失效守卫：指令刷新 deadline + odom 断流（看门狗与主循环共用）
 ├── src/
 │   ├── grid_map.cpp         栅格地图：PGM 读入 + YAML 元数据 + 坐标换算
 │   ├── costmap.cpp          分层代价图：静态/禁行/膨胀/动态
@@ -58,7 +59,7 @@
 │   └── nav_region_fuzz.cpp  全图随机压测 + 撞墙热力（feat/narrow-zone / PR #5）
 ├── ros/
 │   ├── nav_node.cpp         ROS 2 适配层（可选构建）：map + odom + goal_pose → cmd_vel
-│   └── smoke_test.py        手动集成冒烟（rclpy；发地图+位姿+目标，看 cmd_vel 是否非零）
+│   └── smoke_nav_node.py    手动集成冒烟（rclpy；发地图+位姿+目标，看 cmd_vel 是否非零）
 ├── test/                    独立可执行测试（不依赖测试框架）
 │   ├── grid_map_test.cpp    地图读入与坐标换算
 │   ├── costmap_test.cpp     代价图分层、膨胀幂等、过期障碍、细窄禁行带
@@ -66,7 +67,8 @@
 │   ├── pursuit_controller_test.cpp  控制器用例
 │   ├── nav_engine_test.cpp  主循环：到点、拒收致死目标、重规划、NaN/dt 边界、窄区接管
 │   ├── gate_align_test.cpp  两段式对准：切段、反向、限幅、贴墙降速
-│   ├── wall_corner_test.cpp 固定回放：墙角 −69° 起步（真地图+真参数，7.85 s 到达、0 次重规划）
+│   ├── command_guard_test.cpp  指令失效守卫：20 Hz / 2 Hz odom 断流与恢复、指令刷新超时
+│   ├── wall_corner_test.cpp 固定回放：墙角 −69° 起步 + 斜穿柱角（真地图+真参数）
 │   ├── params_test.cpp      参数：默认值、两级覆盖、错键/坏值/越界必须报错
 │   ├── regions_test.cpp     区域表：解析、两种类型语义（tunnel 可开墙、preferred 不行）
 │   ├── types_test.cpp       兵种接口预留（只换数值、不改接口）

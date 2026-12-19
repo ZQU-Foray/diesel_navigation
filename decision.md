@@ -847,3 +847,11 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 - `velocity_smoother` 默认 `max_accel=[2.5, 0, 3.2]`——**角速度也按 3.2 rad/s² 限幅**；我们控制器只限线速度（全向车 omega 恒 0，角速度只出现在窄区接管/差速/stanley；接管那一拍 omega 有阶跃）。P1，动它要重测接管时序。
 - `PoseProgressChecker` 是「位姿移动 ≥0.5 m / 10 s」；我们是「离目标比历史最近再近 0.05 m / 2 s」——对绕路/掉头更敏感（这次失败任务里正是每 2 s 触发一次）。P2，改会动行为基线。
 - 对齐的：`twist_mux` 的 0.5 s timeout ↔ 我们的看门狗（dt+20 ms）；碰撞检查 ↔ 弧预演 + `safety_clamp`；我们 `unknown` 比 Nav2 默认更保守（挡）。
+
+## 2026-12-19 · 响应 2026-12-18 review P1：odom 断流归零挪进独立看门狗
+
+**Context**：hxsdds 12-18 20:04 复测 `0d805a1`：Release CTest 10/10；**P1「里程计断流保护仍受控制周期限制」**——停 odom 到首条零速：20 Hz 260–280 ms、2 Hz 548–581 ms；断流判断还在 `on_timer()` 里，建议并入独立看门狗并加 2 Hz / 20 Hz 断流与恢复的回归测试。
+
+**Decision**：把「指令失效」的两条规则抽成与 ROS/线程无关的 `CommandGuard`（`include/diesel/nav/command_guard.hpp`）：① 指令刷新 deadline（`now + dt + slack`，不变）；② odom 断流 > 250 ms → `poll()` 立刻返回 `kPoseTimeout`。`nav_node` 接法：`on_odom`→`guard.on_odom`、`publish_cmd`→`guard.on_publish`、看门狗（10 ms 线程）→`guard.poll()`（位姿超时优先，其次 deadline）；`on_timer` 仍读 `pose_stale` 不让主循环拿旧位姿算。最近 odom 时刻现在被看门狗线程读，所以 `on_odom` / `on_timer` / `publish_cmd` / `on_watchdog` 统一走 `cmd_mutex_`（原来是主线程独占字段，改成 guarded 状态）。
+
+**验证**：新增 `command_guard_test`（进 ctest，11 个测试）：20 Hz 与 2 Hz 断流都在 250 ms 后的第一个 10 ms 轮询点归零（**260 ms**；旧 2 Hz 要等下一拍 1000 ms），恢复后不再误触发；主循环被堵的 deadline 路径仍为 deadline + 一个轮询周期（70 ms）。Release ctest 11/11、ASan+UBSan 11/11、`colcon build`、clang-format、Python 7 项全过。
