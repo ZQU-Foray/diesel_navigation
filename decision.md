@@ -107,6 +107,8 @@ Context: 参考基线局部代价图挂了 `pb_nav2_plugins` 的 `IntensityVoxel
 （用激光强度生成障碍层），与组织算法结构冲突。
 
 Decision: **不引入 intensity 体素层；动态障碍只来自 `diesel_vision` 的 `WorldSnapshot`。**
+（2026-12-17 旧视觉契约退役后：动态障碍改由**定位**的 `DynamicObstacleArray` /
+`localization/dynamic_obstacles` 提供，见文末 2026-12-19 记录。）
 
 Reason:
 - `foray_docs/algorithm_structure.md` §1.4 明确：激光不参与避障/地形/代价地图；
@@ -855,3 +857,11 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 **Decision**：把「指令失效」的两条规则抽成与 ROS/线程无关的 `CommandGuard`（`include/diesel/nav/command_guard.hpp`）：① 指令刷新 deadline（`now + dt + slack`，不变）；② odom 断流 > 250 ms → `poll()` 立刻返回 `kPoseTimeout`。`nav_node` 接法：`on_odom`→`guard.on_odom`、`publish_cmd`→`guard.on_publish`、看门狗（10 ms 线程）→`guard.poll()`（位姿超时优先，其次 deadline）；`on_timer` 仍读 `pose_stale` 不让主循环拿旧位姿算。最近 odom 时刻现在被看门狗线程读，所以 `on_odom` / `on_timer` / `publish_cmd` / `on_watchdog` 统一走 `cmd_mutex_`（原来是主线程独占字段，改成 guarded 状态）。
 
 **验证**：新增 `command_guard_test`（进 ctest，11 个测试）：20 Hz 与 2 Hz 断流都在 250 ms 后的第一个 10 ms 轮询点归零（**260 ms**；旧 2 Hz 要等下一拍 1000 ms），恢复后不再误触发；主循环被堵的 deadline 路径仍为 deadline + 一个轮询周期（70 ms）。Release ctest 11/11、ASan+UBSan 11/11、`colcon build`、clang-format、Python 7 项全过。
+
+## 2026-12-19 · 接口对齐回复后的文档同步（旧视觉 `WorldSnapshot` → 定位 `DynamicObstacleArray`）
+
+**Context**：hxsdds 在 `diesel_interfaces#20` 的回复（2026-12-18 13:42 CST，`7831519348`）确认了话题/坐标系、`age_sec`、动态障碍契约、取消终态，并指出两点：① 导航历史设计文档里仍有视觉 `WorldSnapshot` 的规划描述；② 问导航要不要给 `LocalizationState` 加 `pose_stamp` 字段来判「位姿量测是否超过 250 ms」。
+
+**Decision**：
+- `docs/nav_architecture.md`：动态障碍来源改成**定位**的 `DynamicObstacleArray`（`localization/dynamic_obstacles`）；头部加 2026-12-19 状态更新（M5/M6/ROS 适配层已落地，旧名称仅留作历史）；`decision.md` 2026-10-27 那条补注引用本条。
+- `pose_stamp`：**当前不需要**。导航的 250 ms 位姿新鲜度按 **odom 的 `header.stamp`** 判（PR #4 `PoseGuard::on_odom`）；`LocalizationState` 只取 `pose_valid` / `state` / `confidence`，它的 `header.stamp`（50 Hz 快照发布时间）只用于 500 ms 健康消息时效——两者不需要量测时间戳。若以后位姿源改成本帧 `LocalizationState.pose`，才需要 `pose_stamp`（语义=该帧位姿对应的量测时刻）。**待回帖确认**（未发）。
