@@ -8,6 +8,11 @@
 > 已经落地的是 M1–M4（接口、地图、代价图、A\*、纯追踪）；
 > **M5 恢复与状态机、M6 端到端、ROS 适配层都还没写**——文中用现在时描述这些部分时，
 > 请按"打算这样做"读，不要当现成能力。
+>
+> **状态更新（2026-12-19）：** 上面那条是 11-04 的快照；现在 M5/M6/ROS 适配层都已落地
+> （现状看 `README.md` / `decision.md`）。动态障碍接口已从旧视觉 `WorldSnapshot` 改为
+> **定位的 `DynamicObstacleArray`（`localization/dynamic_obstacles`）**——旧视觉契约
+> 2026-12-17 退役（`diesel_interfaces#20`）；文中旧名称保留为历史设计记录。
 
 ## 1. 要解决的三个问题
 
@@ -22,7 +27,7 @@
 - **不做在线 SLAM**：地图是随赛季版本化的离线资产。
 - **激光只用于定位**，不参与代价图、不做地形分析
   （依据 `foray_docs/algorithm_structure.md` §1.4/§1.5）。
-- **不自建障碍感知**：动态障碍由 `diesel_vision` 的 `WorldSnapshot` 注入，本仓只消费。
+- **不自建障碍感知**：动态障碍由**定位**的 `DynamicObstacleArray`（`localization/dynamic_obstacles`）注入，本仓只消费。
 - **不做机间通信与协同避让**（2027 赛季约束，见 §2.1）。
 - **不定义 ROS 话题**：核心是纯 C++，ROS 适配层后续另加。
 
@@ -33,7 +38,7 @@
 | 事项 | 归属 | 本仓的接口约定 |
 |---|---|---|
 | 敌我识别（装甲颜色） | `diesel_vision` | 不在本仓职责内；只按几何消费障碍 |
-| 动态障碍检测 | `diesel_vision` | 只消费几何：位置、外接半径、时间戳 |
+| 动态障碍检测 | `diesel_localization` | 只消费几何：位置、外接半径、时间戳 |
 | 定位与地图 | `diesel_localization` | 只消费位姿与地图资产 |
 | 机间通信 / 协同分工 | 本赛季不允许 | 不假设任何共享状态 |
 
@@ -50,9 +55,9 @@
 ## 3. 领域模型
 
 ```
-WorldSnapshot (L3, 只读)          MapAsset (离线)
+LocalizationState + DynamicObstacleArray (定位，只读)   MapAsset (离线)
    ├─ 自身位姿 Pose2               ├─ occupancy 栅格（PGM + YAML）
-   └─ 动态障碍 ObstacleSet         └─ 语义区域 RegionTable
+   └─ 动态障碍 DynamicObstacleArray └─ 语义区域 RegionTable
             │                              │
             └──────────┬───────────────────┘
                        ▼
@@ -318,6 +323,6 @@ omega   = 可选（enable_rotation）；默认 0，全向底盘靠平移绕行
 | 项 | 触发条件 |
 |---|---|
 | θ\* 替换 A\* | 实测折线跟随抖动明显 |
-| 动态障碍层接 `WorldSnapshot` | `diesel_vision` 契约冻结 |
+| 动态障碍层接 `DynamicObstacleArray`（PR #4 已在做） | `diesel_ros_interfaces_onboard` 就绪 |
 | ROS 适配层 | `diesel_robots` 装配根就绪 |
 | 机间协同避让 | **本赛季不允许机间通信，不做**；赛制放开后再议 |

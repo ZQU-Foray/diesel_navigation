@@ -133,7 +133,7 @@ double distance_to_path(const diesel::nav::Path& path, const diesel::nav::Vec2& 
 
 void usage() {
     std::printf("usage: nav_trace --yaml FILE --sx X --sy Y --gx X --gy Y [--csv FILE] "
-                "[--stall-only] [--params YAML] [--robot YAML] [--regions FILE]\n");
+                "[--stall-only] [--print-path] [--params YAML] [--robot YAML] [--regions FILE]\n");
 }
 
 } // namespace
@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
     double gy = 1.0;
     std::string csv;
     bool stall_only = false;
+    bool print_path = false;
     std::string params_path;
     std::string robot_path;
     std::string regions_path;
@@ -173,6 +174,8 @@ int main(int argc, char** argv) {
             regions_path = argv[++i];
         } else if (a == "--stall-only") {
             stall_only = true;
+        } else if (a == "--print-path") {
+            print_path = true;
         } else {
             usage();
             return 2;
@@ -227,6 +230,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("path points=%zu\n", engine.path().size());
+    if (print_path) {
+        for (const diesel::nav::Pose2& p : engine.path()) {
+            std::printf("  path (%.3f, %.3f, %.3f)\n", p.x, p.y, p.yaw);
+        }
+    }
 
     std::FILE* out = nullptr;
     if (!csv.empty()) {
@@ -263,17 +271,18 @@ int main(int argc, char** argv) {
         }
         const bool interesting = (!stall_only) || zero_streak == 5 || engine.replan_count() > 0;
         if (interesting) {
-            std::printf("t=%5.2f pos(%6.2f,%5.2f) v(%5.2f,%5.2f) clear=%5.2f st=%d rep=%d%s\n",
-                        frame * kDt, pose.x, pose.y, command.vx, command.vy, clear,
-                        static_cast<int>(engine.status()), engine.replan_count(),
-                        zero_streak >= 5 ? "  <-- stalled" : "");
+            std::printf(
+                "t=%5.2f pos(%6.2f,%5.2f) v(%5.2f,%5.2f) clear=%5.2f arc=%4.2f st=%d rep=%d%s\n",
+                frame * kDt, pose.x, pose.y, command.vx, command.vy, clear,
+                engine.last_arc_factor(), static_cast<int>(engine.status()), engine.replan_count(),
+                zero_streak >= 5 ? "  <-- stalled" : "");
         }
         if (engine.status() == diesel::nav::NavStatus::kFailed) {
             std::printf("FAILED err=%d at frame %d\n", static_cast<int>(err), frame);
             break;
         }
-        pose.x += command.vx * kDt;
-        pose.y += command.vy * kDt;
+        pose.x += (command.vx * std::cos(pose.yaw) - command.vy * std::sin(pose.yaw)) * kDt;
+        pose.y += (command.vx * std::sin(pose.yaw) + command.vy * std::cos(pose.yaw)) * kDt;
         pose.yaw += command.omega * kDt;
         if (engine.status() == diesel::nav::NavStatus::kReached) {
             std::printf("REACHED at frame %d (%.2f s)\n", frame, frame * kDt);

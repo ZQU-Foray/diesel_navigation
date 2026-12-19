@@ -3,7 +3,7 @@
 <package format="3">
   <name>diesel_navigation</name>
   <version>0.1.0</version>
-  <description>Foray L4 导航：静态地图规划 + 动态障碍规避 + 全向控制器（核心算法不依赖 ROS）</description>
+  <description>Foray L4 导航：静态地图规划 + 动态障碍规避 + 全向控制器（核心算法不依赖 ROS；2027 哨兵实车为全向轮）</description>
   <maintainer email="Heart-0251@outlook.com">Foray Navigation</maintainer>
   <license>Apache-2.0</license>
 

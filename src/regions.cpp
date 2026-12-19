@@ -126,6 +126,11 @@ void apply_preferred_regions(Costmap& map, const CostmapView& source,
             if (hit == nullptr) {
                 continue;
             }
+            // 动态障碍不是墙：区域表（尤其 tunnel 的 force_open）不许把它一起打开。
+            // 2026-12-11 review P0 后半实测：先写洞内障碍再开洞，障碍被抹掉、重叠 17 帧。
+            if (source.dynamic_cell(ix, iy)) {
+                continue;
+            }
             // 未知格永远不打开：没有测绘数据的地方，不许靠区域表猜。
             const uint8_t original = source.cost_at(ix, iy);
             if (original == kCostUnknown) {

@@ -17,6 +17,7 @@
 // 参数读错的代价特别高——它不会崩，只会「车走得怪」，然后人去找算法的问题。
 // 所以这里专门测「错了要说话」的那几条。
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -67,6 +68,45 @@ void test_parse_overrides_numbers_and_bools() {
     check(params.engine.deviation_replan_dist == 0.50, "untouched key keeps default");
 }
 
+/// 差速开关：`pursuit.differential_drive` 能读、默认关、值不合法要报错。
+void test_differential_drive_key() {
+    diesel::nav::NavParams params;
+    std::string error;
+    check(params.pursuit.differential_drive == false, "differential_drive defaults off");
+
+    check(diesel::nav::parse_params_text("pursuit.differential_drive: true\n", &params, &error,
+                                         "<test>"),
+          "differential_drive parses");
+    check(params.pursuit.differential_drive == true, "differential_drive set to true");
+
+    diesel::nav::NavParams broken;
+    std::string broken_error;
+    check(!diesel::nav::parse_params_text("pursuit.differential_drive: maybe\n", &broken,
+                                          &broken_error, "<test>"),
+          "differential_drive rejects bad value");
+    check(!broken_error.empty(), "differential_drive reports error text");
+}
+
+/// 方壳余量：能读、默认 0、负数要报错。
+/// 为什么单测：这个值直接决定"路径离墙多远"，写错一个数量级会让整个场地过不去。
+void test_footprint_margin_key() {
+    diesel::nav::NavParams params;
+    std::string error;
+    check(params.engine.footprint_margin == 0.0, "footprint_margin defaults to 0");
+
+    check(diesel::nav::parse_params_text("engine.footprint_margin: 0.03\n", &params, &error,
+                                         "<test>"),
+          "footprint_margin parses");
+    check(params.engine.footprint_margin > 0.029 && params.engine.footprint_margin < 0.031,
+          "footprint_margin set to 0.03");
+
+    diesel::nav::NavParams broken;
+    std::string broken_error;
+    check(!diesel::nav::parse_params_text("engine.footprint_margin: -0.01\n", &broken,
+                                          &broken_error, "<test>"),
+          "footprint_margin rejects negative");
+    check(!broken_error.empty(), "footprint_margin reports error text");
+}
 /// 两级：先 shared，再 robot——robot 只覆盖它写到的键。
 void test_two_level_override() {
     diesel::nav::NavParams params;
@@ -145,11 +185,43 @@ void test_repo_config_files_load() {
     check(params.pursuit.max_linear > 0.0, "repo config gives a usable speed limit");
 }
 
+/// 控制周期必须 ≤ 安全阀的检查窗口（2026-12-15 review P0：1 Hz 时 0.876 s 压上墙）。
+void test_control_rate_bounds() {
+    std::string error;
+    check(diesel::nav::validate_control_rate(20.0, &error), "20 Hz accepted");
+    check(diesel::nav::validate_control_rate(2.0, &error), "2 Hz (== horizon) accepted");
+    check(!diesel::nav::validate_control_rate(1.0, &error), "1 Hz rejected");
+    check(contains(error, "control_rate"), "error names control_rate");
+    check(!diesel::nav::validate_control_rate(0.0, &error), "0 Hz rejected");
+    check(!diesel::nav::validate_control_rate(-5.0, &error), "negative rejected");
+    check(!diesel::nav::validate_control_rate(std::nan(""), &error), "NaN rejected");
+    // 支持范围上界 100 Hz（节点里 dt 的下限 0.01 s；再快量到的时间就失真了）
+    check(diesel::nav::validate_control_rate(100.0, &error), "100 Hz accepted");
+    check(!diesel::nav::validate_control_rate(101.0, &error), "101 Hz rejected");
+    check(!diesel::nav::validate_control_rate(1e8, &error), "absurd high rate rejected");
+    check(contains(error, "control_rate"), "high-rate error names control_rate");
+    // 常量自洽：窗口 0.5 s → 最低 2 Hz
+    check(diesel::nav::kMinControlRateHz * diesel::nav::kSafetyCheckHorizonS == 1.0,
+          "horizon == 1 / min rate");
+}
+
+/// 安全阀的余量只能是 0 或正数：负数会把车壳判小（方壳半宽变小）→ 安全阀反而看不见墙。
+void test_validate_params_rejects_negative_safety_margin() {
+    std::string error;
+    diesel::nav::NavParams params;
+    check(diesel::nav::validate_params(params, &error), "default params are valid");
+    params.engine.safety_margin = -0.01;
+    check(!diesel::nav::validate_params(params, &error), "negative safety_margin rejected");
+    check(contains(error, "safety_margin"), "error names safety_margin");
+}
+
 } // namespace
 
 int main() {
     test_defaults_match_struct_defaults();
     test_parse_overrides_numbers_and_bools();
+    test_differential_drive_key();
+    test_footprint_margin_key();
     test_two_level_override();
     test_unknown_key_is_error();
     test_bad_number_is_error();
@@ -157,6 +229,8 @@ int main() {
     test_range_validation();
     test_missing_file_is_error();
     test_repo_config_files_load();
+    test_control_rate_bounds();
+    test_validate_params_rejects_negative_safety_margin();
 
     if (g_failures != 0) {
         std::printf("%d test(s) failed\n", g_failures);
