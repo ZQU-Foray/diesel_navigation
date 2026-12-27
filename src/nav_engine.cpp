@@ -267,7 +267,6 @@ bool NavEngine::gate_control(const CostmapView& map, const Pose2& pose, double d
     gate_timer_s_ = 0.0;
     gate_entry_x_ = entry_x;
     gate_exit_x_ = exit_x;
-    gate_axis_y_ = axis_y;
     gate_dir_ = dir;
 
     VelocityCommand cmd = to_body(pose, gate_.Update(pose, local_clearance(safe_, here)));
@@ -352,7 +351,7 @@ bool NavEngine::align_before_narrow(const Pose2& pose, VelocityCommand* out) {
     return true;
 }
 
-void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
+bool NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     std::string error;
     // 每次都从原图重建：动态障碍会变，缓存一份旧的比不做更危险。
     // 原点也要比：宽高和分辨率不变、原点挪了 0.5 m 时，派生图若不重建，
@@ -363,11 +362,13 @@ void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
         safe_.resolution() != map.resolution() || std::fabs(safe_origin.x - map_origin.x) > 1e-9 ||
         std::fabs(safe_origin.y - map_origin.y) > 1e-9) {
         if (!safe_.init(map.width(), map.height(), map.resolution(), map_origin, &error)) {
-            return;
+            return false;
         }
     }
     // 清成未知，再用静态层把非未知格刷进来（set_static_layer 内部会 reset）。
-    safe_.set_static_layer(map, &error);
+    if (!safe_.set_static_layer(map, &error)) {
+        return false;
+    }
     const double radius = std::max(0.0, inflate_radius);
     if (radius > 0.0) {
         // 内切半径 = 车体半径：这个距离内一律致死，规划自然走中间。
@@ -377,6 +378,7 @@ void NavEngine::build_safe_map(const CostmapView& map, double inflate_radius) {
     }
     // 隧道这类「窄但确实能过」的通道：膨胀会把口子糊死，所以膨胀之后要刷回来。
     apply_preferred_regions(safe_, map, preferred_regions_);
+    return true;
 }
 
 void NavEngine::clear_disc(Costmap& map, const CostmapView& source, const Vec2& center,
@@ -397,35 +399,6 @@ void NavEngine::clear_disc(Costmap& map, const CostmapView& source, const Vec2& 
             map.force_cost(cx + dx, cy + dy, kCostFree);
         }
     }
-}
-
-Vec2 NavEngine::escape_direction(const CostmapView& map, const Vec2& point) const {
-    int cx = 0;
-    int cy = 0;
-    if (!map.world_to_grid(point, &cx, &cy)) {
-        return Vec2{0.0, 0.0};
-    }
-    const int span = static_cast<int>(std::ceil(options_.robot_radius * 2.0 / map.resolution()));
-    double best = std::numeric_limits<double>::max();
-    Vec2 away{0.0, 0.0};
-    for (int dy = -span; dy <= span; ++dy) {
-        for (int dx = -span; dx <= span; ++dx) {
-            if (map.cost_at(cx + dx, cy + dy) != kCostLethal) {
-                continue;
-            }
-            Vec2 lethal{};
-            if (!map.grid_to_world(cx + dx, cy + dy, &lethal)) {
-                continue;
-            }
-            const double d = std::hypot(point.x - lethal.x, point.y - lethal.y);
-            if (d < best) {
-                best = d;
-                const double inv = d > 1e-6 ? 1.0 / d : 0.0;
-                away = Vec2{(point.x - lethal.x) * inv, (point.y - lethal.y) * inv};
-            }
-        }
-    }
-    return away;
 }
 
 double NavEngine::local_clearance(const CostmapView& map, const Vec2& point) const {
@@ -782,7 +755,9 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     const bool use_footprint = options_.footprint_half_width > 0.0;
     const double plan_inflate = use_footprint ? 0.0 : options_.robot_radius;
 
-    build_safe_map(map, plan_inflate);
+    if (!build_safe_map(map, plan_inflate)) {
+        return NavError::kNoPath; // 地图不可用：派生图建不起来，没法规划
+    }
     safe_version_ = map.content_version();
     safe_invalid_ = false;
     clear_disc(safe_, map, Vec2{goal.x, goal.y}, options_.robot_radius * 1.2);
@@ -890,7 +865,9 @@ NavError NavEngine::plan_once(const CostmapView& map, const Pose2& pose, const P
     }
     // 兜底：车贴着墙时，它自己那一格也被算成障碍，规划器于是"原地无法出发"。
     // 清掉车周围一圈再试一次——车真的在那儿，它必须能开出来。
-    build_safe_map(map, plan_inflate);
+    if (!build_safe_map(map, plan_inflate)) {
+        return NavError::kNoPath; // 地图不可用：派生图建不起来，没法规划
+    }
     safe_version_ = map.content_version();
     safe_invalid_ = false;
     clear_disc(safe_, map, Vec2{pose.x, pose.y}, options_.robot_radius * 1.3);
@@ -1016,10 +993,21 @@ NavError NavEngine::step_impl(const CostmapView& map, const Pose2& pose, double 
     // 每次 step 都得重建。只比版本号（0 == 0）会把旧安全图一直用下去——内容在
     // 原地改了（比如加一堵墙）车会直接开过去（同类 2026-12-12 / 12-13 review P0）。
     const bool version_unknown = map_version == 0;
+    const Vec2 map_origin = map.origin();
+    const Vec2 safe_origin = safe_.origin();
     if (safe_invalid_ || version_unknown || safe_.width() != map.width() ||
-        safe_.height() != map.height() || safe_version_ != map_version) {
+        safe_.height() != map.height() || safe_.resolution() != map.resolution() ||
+        safe_origin.x != map_origin.x || safe_origin.y != map_origin.y ||
+        safe_version_ != map_version) {
         const bool use_footprint = options_.footprint_half_width > 0.0;
-        build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius);
+        if (!build_safe_map(map, use_footprint ? 0.0 : options_.robot_radius)) {
+            // 派生图建不起来（地图不可用）：这一拍不发指令，等下一拍/新地图再试。
+            // 原来 `build_safe_map` 吞掉失败，却照样把 safe_version_ 置成新版本 → 旧 safe_
+            // 被当成新图用（2026-12-27 自查）。
+            safe_invalid_ = true;
+            safe_version_ = 0;
+            return NavError::kInvalidInput;
+        }
         safe_version_ = map_version;
         safe_invalid_ = false;
     }

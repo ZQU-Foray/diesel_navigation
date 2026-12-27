@@ -416,6 +416,45 @@ void test_stanley_cross_track_sign() {
     check(std::fabs(cmd_centre.omega) < 1e-6, "stanley: no turn when on the line");
 }
 
+/// `pursuit.lookahead_lateral_gain` 要真的接进控制器（2026-12-27 自查：结构体里有字段、
+/// 控制器里却写死 1.6，yaml/loader 也没有这个键——调它不会有任何反应）。
+/// 车离线 0.5 m、初始前视 0.35 m：gain 越大前视拉得越远，方向越贴路径（|vy/vx| 越小）。
+void test_lookahead_lateral_gain_wired() {
+    diesel::nav::Path path;
+    for (int i = 0; i <= 40; ++i) {
+        path.push_back(diesel::nav::Pose2{0.05 * i, 0.0, 0.0}); // 沿 +x、2 m 长
+    }
+    const diesel::nav::Pose2 pose{0.2, 0.5, 0.0};
+
+    auto ratio_with_gain = [&](double gain) {
+        diesel::nav::PursuitParams params;
+        params.lookahead_lateral_gain = gain;
+        diesel::nav::PursuitController controller(params);
+        diesel::nav::VelocityCommand cmd;
+        controller.compute(pose, path, 0.05, &cmd);
+        return std::fabs(cmd.vy) / std::fabs(cmd.vx); // 车体系 = 世界系（yaw=0）
+    };
+
+    const double small_gain = ratio_with_gain(0.2);   // 前视留在 0.35 m → 方向更侧
+    const double default_gain = ratio_with_gain(1.6); // 前视被拉到 0.8 m
+    const double big_gain = ratio_with_gain(4.0);     // 前视拉到 lookahead_max=2.0 m
+    check(small_gain > default_gain + 1e-6, "lateral gain: smaller gain turns more sideways");
+    check(default_gain > big_gain + 1e-6, "lateral gain: larger gain looks farther ahead");
+    check(std::fabs(diesel::nav::PursuitParams{}.lookahead_lateral_gain - 1.6) < 1e-12,
+          "lateral gain: default stays 1.6 (baseline unchanged)");
+}
+
+/// 位姿 yaw 是 NaN 也必须判非法（`NavEngine` 会挡，但控制器是公共类，直接调用方也会中）。
+/// 否则 cos/sin→NaN，幅值限幅的比较为假，直接把 NaN 指令发出去。
+void test_nan_yaw_is_invalid() {
+    diesel::nav::PursuitController controller;
+    const diesel::nav::Path path = make_straight_path();
+    diesel::nav::VelocityCommand command{};
+    check(controller.compute(diesel::nav::Pose2{0.2, 0.0, std::nan("")}, path, 0.05, &command) ==
+              diesel::nav::NavError::kInvalidInput,
+          "invalid: NaN yaw rejected");
+}
+
 } // namespace
 
 int main() {
@@ -433,6 +472,8 @@ int main() {
     test_rotate_to_heading_before_moving();
     test_clearance_scaling_slows_down();
     test_stanley_cross_track_sign();
+    test_lookahead_lateral_gain_wired();
+    test_nan_yaw_is_invalid();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

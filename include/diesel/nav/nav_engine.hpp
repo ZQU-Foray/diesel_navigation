@@ -90,10 +90,6 @@ class NavEngine {
         double stall_window_s{2.0};
         /// 判停滞的最小推进量（米）。
         double stall_progress_m{0.05};
-        /// 安全自检往前看多久（秒）：按当前指令推演这段路程，看会不会撞上去。
-        double preview_time_s{0.15};
-        /// 撞上去就按这个比例减速（爬行），还不行为零速并重规划。
-        double creep_scale{0.25};
         /// 沿指令弧做车身碰撞预演的时间长度（秒）。0 = 退回旧的「单点 + 圆盘」检查。
         ///
         /// 0.6 s 的依据：0.9 m/s 下能提前看见 0.54 m，比「投影 0.15 s（0.13 m）」多出四倍
@@ -284,7 +280,9 @@ class NavEngine {
     /// @param inflate_radius 圆盘膨胀半径（米）。**启用方壳校验时必须传 0**：
     ///        方壳自己就是碰撞判据，再叠加圆盘等于双重计（0.82 m 隧道会被算成
     ///        需要 0.62 m 净空，直接判死——2026-12-07 实测：左上→右下从 12.6 m 绕成 19.0 m）。
-    void build_safe_map(const CostmapView& map, double inflate_radius);
+    /// @return false = 派生图建不起来（地图尺寸/原点非法等）。调用方必须当"地图不可用"处理，
+    ///         不能照样把 `safe_version_` 置成新版本（2026-12-27 自查：原来失败被吞掉）。
+    bool build_safe_map(const CostmapView& map, double inflate_radius);
 
     /// 把 `center` 周围 `radius` 内**被膨胀层盖住**的格子清成自由（起点/终点兜底用）。
     /// @param source 原图：原图上就是致死/未知的格子**不清**——否则会在薄墙上打出洞，
@@ -294,9 +292,6 @@ class NavEngine {
 
     /// 某点附近的最小净空（米）：扫半径内的小窗口，O((2r/res)^2)，够便宜。
     double local_clearance(const CostmapView& map, const Vec2& point) const;
-
-    /// 远离最近障碍的方向（单位向量）；四周都没有障碍时返回 {0,0}。
-    Vec2 escape_direction(const CostmapView& map, const Vec2& point) const;
 
     /// 从 `a` 到 `b` 这一段（按格子采样）是否没有致死/未知格。
     bool segment_clear(const CostmapView& map, const Vec2& a, const Vec2& b) const;
@@ -373,7 +368,6 @@ class NavEngine {
     double gate_timer_s_{0.0};
     double gate_entry_x_{0.0};
     double gate_exit_x_{0.0};
-    double gate_axis_y_{0.0};
     double gate_dir_{1.0};
     /// 诊断计数：本任务内是否检测到隧道、启动/超时次数。
     bool gate_detected_{false};

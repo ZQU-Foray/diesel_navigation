@@ -153,14 +153,27 @@ void test_range_validation() {
     check(!diesel::nav::parse_params_text("engine.robot_radius: -0.2\n", &params, &error, "x.yaml"),
           "negative radius rejected");
 
+    // 2026-12-27：`engine.preview_time_s` / `engine.creep_scale` 是旧自检的残留字段
+    // （解析并校验了、却没有任何代码读），已删；旧配置还留着会按未知键报错（见 README 升级注意）。
     diesel::nav::NavParams params2;
     check(!diesel::nav::parse_params_text("engine.creep_scale: 1.5\n", &params2, &error, "x.yaml"),
-          "creep_scale above 1 rejected");
+          "removed creep_scale is rejected as an unknown key");
 
     diesel::nav::NavParams params3;
     check(
         !diesel::nav::parse_params_text("pursuit.curvature_max: 0.2\n", &params3, &error, "x.yaml"),
         "curvature_max below curvature_min rejected");
+
+    // 2026-12-27：`pursuit.lookahead_lateral_gain` 以前是「结构体有字段、控制器写死 1.6、
+    // yaml 也没这个键」；现在接上 loader 与校验，0 / 负数必须拒绝。
+    diesel::nav::NavParams params4;
+    check(!diesel::nav::parse_params_text("pursuit.lookahead_lateral_gain: 0\n", &params4, &error,
+                                          "x.yaml"),
+          "lookahead_lateral_gain 0 rejected");
+    diesel::nav::NavParams params5;
+    check(!diesel::nav::parse_params_text("pursuit.lookahead_lateral_gain: -1.1\n", &params5,
+                                          &error, "x.yaml"),
+          "negative lookahead_lateral_gain rejected");
 }
 
 void test_missing_file_is_error() {
@@ -183,6 +196,8 @@ void test_repo_config_files_load() {
     }
     check(params.engine.robot_radius > 0.0, "repo config gives a usable radius");
     check(params.pursuit.max_linear > 0.0, "repo config gives a usable speed limit");
+    check(std::fabs(params.pursuit.lookahead_lateral_gain - 1.6) < 1e-9,
+          "repo config carries pursuit.lookahead_lateral_gain");
 }
 
 /// 控制周期必须 ≤ 安全阀的检查窗口（2026-12-15 review P0：1 Hz 时 0.876 s 压上墙）。

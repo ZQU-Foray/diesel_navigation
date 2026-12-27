@@ -26,7 +26,7 @@
 | `src/costmap.cpp` | 静态 / 禁行 / 膨胀 / 动态 四层代价图 | `costmap_test` |
 | `src/astar_planner.cpp` | A\*（8 邻接、禁斜穿犄角、视线捷径化、偏好代价） | `astar_planner_test` |
 | `src/pursuit_controller.cpp` | 纯追踪（全向、曲率与到点降速、幅值与变化率限幅） | `pursuit_controller_test` |
-| `src/nav_engine.cpp` | **主循环**：规划 → 跟踪 → 判到达 → 偏离/停滞重规划；安全层与护栏层两级膨胀、起终点兜底、安全自检；**窄区接管**（2026-12-10：路径横穿隧道时交给 `GateAlignController` 对准 + 直进） | `nav_engine_test` |
+| `src/nav_engine.cpp` | **主循环**：规划 → 跟踪 → 判到达 → 偏离/停滞重规划；安全层膨胀 + 方壳预演/输出安全阀、起终点兜底、安全自检；**窄区接管**（2026-12-10：路径横穿隧道时交给 `GateAlignController` 对准 + 直进） | `nav_engine_test` |
 | `include/diesel/nav/gate_align.hpp` + `src/gate_align.cpp` | **两段式进窄区对准**：先在对准线上摆正，再沿轴直进；反向穿洞取离车头最近的 0/π（方壳对称，不原地转 180°） | `gate_align_test` |
 | `include/diesel/nav/params.hpp` + `src/params.cpp` | **参数出代码**：扁平 YAML 两级覆盖（`shared` → `<robot>`），未知键与越界值直接报错 | `params_test` |
 | `include/diesel/nav/regions.hpp` + `src/regions.cpp` | **区域表**：把「图上画成墙、但人能过」的隧道补回代价图（`tunnel` 可覆盖墙，`preferred` 不行） | `regions_test` |
@@ -53,8 +53,8 @@
   （`safe_`），那张图每步都建、但没有任何地方读它（实测占 1000 组压测墙钟约一半，删掉后结果逐字节一致）。
 - **起终点兜底**：`clear_disc()` 清掉车 / 终点周围一圈被膨胀盖住的格子；但**原图上是墙或未知的格子绝不清**
   （清了会在薄墙上打洞——实测 33 条路径里 13 条穿墙）。
-- **原点必须继承**：安全图沿用原图 `origin()`；派生图与原图原点不一致时**直接拒绝规划**
-  （此前写死 `(0,0)`，整张障碍布局偏了 0.4 m）。
+- **原点必须继承**：安全图沿用原图 `origin()` 与分辨率；宽高 / 分辨率 / 原点不一致（或内容版本变了）
+  就按新图重建（此前写死 `(0,0)`，整张障碍布局偏了 0.4 m；2026-12-13 起原点挪了也会重建）。
 - **恢复**：偏离超阈值 / 停滞超时重规划，次数用尽才失败；前方被判死时朝「净空变大」的方向退一小步，
   先退再跟。
 - **边界防护**：`dt ≤ 0`、NaN 位姿一律 `kInvalidInput` —— 上游一帧坏数据不许被判成「到了」。
@@ -129,6 +129,10 @@ ctest --test-dir ~/.cache/diesel-navigation-build --output-on-failure
 > **升级注意（2026-12-15）**：`engine.guard_ratio_max` 与 `engine.guard_floor_ratio` 已删除
 > （「护栏图」在 2026-12-15 删掉了：方壳预演早就改用安全层，那张图每步都建、没人读）。
 > 从旧版拷来的 `shared.yaml` 如果还留着这两行，加载会因**未知键**直接报错退出——删掉即可。
+>
+> **升级注意（2026-12-27）**：`engine.preview_time_s` 与 `engine.creep_scale` 已删除——它们是
+> 「安全自检 / 撞了按比例爬行」的旧字段，早被 `arc_free_factor` + `safety_margin` 取代，代码里
+> 从来没人读（2026-12-27 对照开源自查时发现是死配置）。旧配置还留着这两行同样会**未知键**报错，删掉即可。
 > 删掉之后 `ctest` 与 `nav_demo` 行为与之前一致（60 组随机任务逐字节一致）。
 
 ### 区域表（隧道）

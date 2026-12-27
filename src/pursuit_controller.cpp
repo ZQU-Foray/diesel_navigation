@@ -301,7 +301,8 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
     if (out == nullptr) {
         return NavError::kInvalidInput;
     }
-    if (path.size() < 2 || !(dt > 0.0) || !std::isfinite(pose.x) || !std::isfinite(pose.y)) {
+    if (path.size() < 2 || !(dt > 0.0) || !std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+        !std::isfinite(pose.yaw)) {
         return NavError::kInvalidInput;
     }
 
@@ -382,9 +383,10 @@ NavError PursuitController::compute(const Pose2& pose, const Path& path, double 
     double cross = 0.0;
     Vec2 target = lookahead_point(path, current, lookahead, progress_s_, &s0, &cross);
 
-    // 前视不许短于横向偏差的 1.6 倍：否则前视点会跑到车的正侧方（航向差≈90°），
-    // vx = v·cos(90°) ≈ 0，车原地打转出不来（2026-12-04 实测卡死）。
-    const double lateral_floor = std::min(params_.lookahead_max, 1.6 * cross);
+    // 前视不许短于横向偏差的 1.6 倍（`lookahead_lateral_gain`）：否则前视点会跑到车的正侧方
+    // （航向差≈90°），vx = v·cos(90°) ≈ 0，车原地打转出不来（2026-12-04 实测卡死）。
+    const double lateral_floor =
+        std::min(params_.lookahead_max, params_.lookahead_lateral_gain * cross);
     if (lateral_floor > lookahead) {
         lookahead = lateral_floor;
         target = lookahead_point(path, current, lookahead, progress_s_, &s0, &cross);

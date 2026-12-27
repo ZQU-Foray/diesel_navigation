@@ -141,12 +141,6 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "engine.collision_step_s") {
         return read_number(key, value, &p.engine.collision_step_s, parse_double, ctx);
     }
-    if (key == "engine.preview_time_s") {
-        return read_number(key, value, &p.engine.preview_time_s, parse_double, ctx);
-    }
-    if (key == "engine.creep_scale") {
-        return read_number(key, value, &p.engine.creep_scale, parse_double, ctx);
-    }
     if (key == "engine.heading_tolerance") {
         return read_number(key, value, &p.engine.heading_tolerance, parse_double, ctx);
     }
@@ -228,6 +222,9 @@ bool apply_key(const std::string& key, const std::string& value, NavParams& p, c
     if (key == "pursuit.lookahead_corner_ratio") {
         return read_number(key, value, &p.pursuit.lookahead_corner_ratio, parse_double, ctx);
     }
+    if (key == "pursuit.lookahead_lateral_gain") {
+        return read_number(key, value, &p.pursuit.lookahead_lateral_gain, parse_double, ctx);
+    }
     if (key == "pursuit.curvature_forward_dist") {
         return read_number(key, value, &p.pursuit.curvature_forward_dist, parse_double, ctx);
     }
@@ -301,12 +298,6 @@ bool validate_params(const NavParams& params, std::string* error) {
     }
     if (params.engine.stall_progress_m < 0.0) {
         return bad("engine.stall_progress_m 不能为负");
-    }
-    if (params.engine.preview_time_s < 0.0) {
-        return bad("engine.preview_time_s 不能为负");
-    }
-    if (!(params.engine.creep_scale > 0.0 && params.engine.creep_scale <= 1.0)) {
-        return bad("engine.creep_scale 必须落在 (0, 1]");
     }
     if (!(params.engine.heading_tolerance > 0.0)) {
         return bad("engine.heading_tolerance 必须为正");
@@ -406,6 +397,9 @@ bool validate_params(const NavParams& params, std::string* error) {
     if (!(params.pursuit.lookahead_corner_ratio > 0.0 &&
           params.pursuit.lookahead_corner_ratio <= 1.0)) {
         return bad("pursuit.lookahead_corner_ratio 必须落在 (0, 1]");
+    }
+    if (!(params.pursuit.lookahead_lateral_gain > 0.0)) {
+        return bad("pursuit.lookahead_lateral_gain 必须为正（前视 ≥ gain × 横向偏差）");
     }
     if (!(params.pursuit.stop_tolerance > 0.0)) {
         return bad("pursuit.stop_tolerance 必须为正");

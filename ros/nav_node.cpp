@@ -338,7 +338,8 @@ class NavNode : public rclcpp::Node {
             }
         }
 
-        // 诊断：每秒一行。卡住时靠这三个数分开"引擎判压墙"和"控制器不给前进"。
+        // 诊断：每 20 拍一行（20 Hz 时约 1 s
+        // 一行）。卡住时靠这三个数分开"引擎判压墙"和"控制器不给前进"。
         static int dbg = 0;
         if (++dbg % 20 == 0) {
             RCLCPP_INFO(get_logger(),

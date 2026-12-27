@@ -865,3 +865,57 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 **Decision**：
 - `docs/nav_architecture.md`：动态障碍来源改成**定位**的 `DynamicObstacleArray`（`localization/dynamic_obstacles`）；头部加 2026-12-19 状态更新（M5/M6/ROS 适配层已落地，旧名称仅留作历史）；`decision.md` 2026-10-27 那条补注引用本条。
 - `pose_stamp`：**当前不需要**。导航的 250 ms 位姿新鲜度按 **odom 的 `header.stamp`** 判（PR #4 `PoseGuard::on_odom`）；`LocalizationState` 只取 `pose_valid` / `state` / `confidence`，它的 `header.stamp`（50 Hz 快照发布时间）只用于 500 ms 健康消息时效——两者不需要量测时间戳。若以后位姿源改成本帧 `LocalizationState.pose`，才需要 `pose_stamp`（语义=该帧位姿对应的量测时刻）。**待回帖确认**（未发）。
+
+## 2026-12-27 · 对照开源/社区再查：死配置、口径不一致、防御性补齐（P1 只记录）
+
+**Context**：用户「参考一下开源等社区资料，再检验一次 nav 仓库，看看是否存在问题或者是能进一步优化」。
+对照 Nav2 文档（Regulated Pure Pursuit / velocity_smoother / PoseProgressChecker / costmap inflation）与社区做法，
+并用一个只读 subagent 交叉看了一遍。目标标准 C++17（`CMakeLists.txt:7` `CMAKE_CXX_STANDARD 17`）。本轮没动行为基线：
+修完 Release ctest 11/11、ASan+UBSan 11/11、Python 7/7、fuzz 2027/2028 各 1000 与改前同口径（见下）。
+
+**已改**：
+- **死配置 `pursuit.lookahead_lateral_gain`**：`PursuitParams` 里有字段（默认 1.6），控制器里却写死 `1.6`、yaml/loader 也没这个键，
+  调它完全没反应（和 `astar.max_expansions` 同类）。现已接进 `compute()`、`params.cpp`、`shared.yaml`（默认仍 1.6 → 基线不变）；
+  新增单测 `test_lookahead_lateral_gain_wired`（gain 越大前视越远、方向越贴路径）与 0/负数校验。
+- **`kCostReserved`(254) 规划/执行不同尺子**：`costmap_view.hpp` 和引擎的方壳/净空把它当障碍，A* 的 `step_weight` 却按膨胀带折算、
+  `footprint_free`/邻居/起终点检查都不挡 254 → 一旦有人写入 254 就是「规划穿、执行挡」。A* 现在在 `step_weight`、邻居、斜穿、起终点、
+  `footprint_free` 五处都挡 254（正常配置不变）；新增 `test_reserved_cells_block_path`。
+- **`PursuitController::compute` 漏判 NaN yaw**：只查 x/y，`cos/sin` 变 NaN 后幅值限幅的比较全为假，直接把 NaN 指令发出去
+  （`NavEngine` 有挡，但控制器是公共类）。补 `!isfinite(pose.yaw)` + 单测。
+- **死配置 `engine.preview_time_s` / `engine.creep_scale` 已删**：`Options` 字段、loader、校验、`shared.yaml` 全清掉——它们是旧自检
+  （「往前看 0.15 s」「撞了爬行」）的残留，早被 `arc_free_factor` + `safety_margin` 取代，全仓没有任何代码读。旧配置还留着这两行会按
+  **未知键**报错退出（`README` 已加「升级注意（2026-12-27）」）。顺带删了同样没人调用的 `escape_direction()` 与只写不读的 `gate_axis_y_`。
+- **派生图重建/失败口径**：`step()` 的重建条件原来只看宽高 + 版本，没看 `origin/resolution`（自定义 `CostmapView` 原点变了但版本没变 → 旧
+  `safe_` 继续用，world↔grid 错位）；现在把 origin/resolution 也纳入条件。`build_safe_map` 原来吞掉 `init`/`set_static_layer` 失败、
+  调用方照样把 `safe_version_` 置成新版本 → 改成返回 `bool`，`step()` 失败返回 `kInvalidInput` 并保留 `safe_invalid_=true` 重试，
+  `plan_once` 失败返回 `kNoPath`。
+- **文档漂移**：`shared.yaml` 的 differential 注释还写「哨兵按实车是差速的，在 rmul_2027.yaml 里打开」（其实 12-08 起是四个全向轮、文件里是 false）
+  → 更正；`shared.yaml` 的「撞了按 1/0.75/0.5/0.25/0 逐级降速」→ 实际是 `arc_free_factor` 连续比例；`README`/`plan` 的「安全层与护栏层两级膨胀」
+  （护栏图 12-15 已删）与「原点不一致直接拒绝规划」→ 改成现状；`nav_node` 的「诊断每秒一行」→ 每 20 拍一行（20 Hz 时约 1 s）。
+
+**查出来但没改（要 A/B，见下）**：
+- **P1 · 控制器状态污染 + `last_command_` 与真实输出脱节**：`step_impl` 的四档前视试探都在**同一个** `controller_` 上调 `compute()`，
+  `compute()` 会写 `last_command_`/`progress_s_`；被 `arc_free_factor` 否掉的候选写进去就没再清，最终指令又被 `factor` 缩放、
+  被 `safety_clamp` 削过 → 下一拍的 `max_accel·dt` 基准是「没发出去的值」，量级一放大就会单拍跳变 > `max_accel·dt`
+  （对照 Nav2：候选评估在 `controller_server` 里是局部的，加速度限幅放在 `velocity_smoother` 最后一道兜所有来源）。
+  我试过「拷一份 probe 试算、选中才提交 + 把真实输出同步回控制器」：单元测试大体过，但 `nav_engine_test` 的 `arc: stops before the
+  footprint touches the wall` 挂了——贴墙时车会沿 `safety_clamp` 的让步档（`margin -= 0.01` 的当前能保持余量）再多蹭 1.6 mm 到接触。
+  已 **revert**，原始基线不动；下一轮带 A/B 再做（顺带要决定 `safety_clamp` 的「当前能保持余量」让步是否改成「只许平行、不许再靠近」）。
+- 角速度没有加速度限幅（Nav2 `velocity_smoother` 默认 `max_accel=[2.5, 0, 3.2]`）；`gate_control`/`align_before_narrow` 的输出也绕过 `max_accel`
+  （`gate_align.cpp:52-54` 直接 Clamp 到 max_linear/max_angular）。12-18 已记，仍未动（会改接管时序）。
+- `PoseProgressChecker` 是「位姿移动 ≥0.5 m / 10 s」，我们是「离目标比历史最近再近 0.05 m / 2 s」；对绕路/掉头更敏感。12-18 已记。
+- `align_before_narrow` 的 `kExitRad` 声明后 `(void)`（头注释写「15° 进、5° 出」有回滞，实际是 12°/12° 无回滞，差速专用）。
+- `astar_planner.cpp::footprint_free` 带半格容差 `tol`，`nav_engine.cpp::footprint_blocked` 故意不带——注释却写「口径完全一致」（规划更保守，安全侧）。
+- `set_goal` 的「按目标容差调小 `stop_tolerance`」只在 `stop_tolerance >= xy_tolerance` 时重建 `controller_`，否则沿用上一个目标留下的那一个
+  （默认目标 0.15 → stop 0.12；下一个目标 0.20 时仍 0.12）。实际被 `reached()` 先拦，影响很小。
+- 性能候选：`lookahead_point` 每次重建 `cum` 弧长向量（一拍最多 4 档 × 2-3 次调用）；`estimate_curvature` 没带 `progress_s_` hint，
+  用的是全局投影（与主投影口径不一致，弯道旁可能跳段）。对标 Nav2 RPP：曲率按路径预计算一次、候选不重投影。
+
+**对照开源（参考）**：Regulated Pure Pursuit（collision detection 时间投影 / 速度随曲率与贴近障碍降速 / approach scaling / rotate_to_heading）
+— https://docs.nav2.org/configuration/packages/configuring-regulated-pp.html ；velocity_smoother `max_accel` 默认 `[2.5, 0, 3.2]`
+— https://docs.nav2.org/configuration/packages/configuring-velocity-smoother.html ；PoseProgressChecker `required_movement_radius 0.5` /
+`movement_time_allowance 10.0` — https://docs.nav2.org/configuration/packages/configuring-pose-progress-checker.html 。
+
+**验证**：Release ctest 11/11（新增 4 条用例：lookahead_lateral_gain 接线、reserved 254、NaN yaw、参数拒绝）；ASan+UBSan 11/11；
+Python `test_config_consistency.py` 7/7；clang-format 干净。fuzz（rmul_2027 配置，`nav_region_fuzz`）种子 2027 / 2028 各 1000：
+**reached 1000/1000、hit 0、graze 0、min_clear 0.025、error 0**；种子 2027 的总步数 90771 与改前逐字节相同 —— 本轮不改行为基线。

@@ -61,7 +61,7 @@ double step_weight(uint8_t cost, double cost_weight, double prefer_weight) {
     if (cost == kCostLethal) {
         return std::numeric_limits<double>::infinity();
     }
-    if (cost == kCostUnknown) {
+    if (cost == kCostUnknown || cost == kCostReserved) {
         return std::numeric_limits<double>::infinity();
     }
     if (cost == kCostPreferred) {
@@ -115,7 +115,7 @@ bool footprint_free(const CostmapView& map, const Vec2& center, double yaw, doub
     for (int iy = iy0; iy <= iy1; ++iy) {
         for (int ix = ix0; ix <= ix1; ++ix) {
             const uint8_t cost = map.cost_at(ix, iy);
-            if (cost != kCostLethal && cost != kCostUnknown) {
+            if (cost != kCostLethal && cost != kCostUnknown && cost != kCostReserved) {
                 continue;
             }
             Vec2 cell{};
@@ -279,10 +279,12 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
         options.max_expansions > 0 ? options.max_expansions : params_.max_expansions;
     const auto started = std::chrono::steady_clock::now();
 
-    if (cost_of(start_x, start_y) == kCostLethal || cost_of(start_x, start_y) == kCostUnknown) {
+    if (cost_of(start_x, start_y) == kCostLethal || cost_of(start_x, start_y) == kCostUnknown ||
+        cost_of(start_x, start_y) == kCostReserved) {
         return NavError::kInvalidInput; // 起点在致死/未知格：先让上层把人放好
     }
-    if (cost_of(goal_x, goal_y) == kCostLethal || cost_of(goal_x, goal_y) == kCostUnknown) {
+    if (cost_of(goal_x, goal_y) == kCostLethal || cost_of(goal_x, goal_y) == kCostUnknown ||
+        cost_of(goal_x, goal_y) == kCostReserved) {
         return NavError::kGoalInLethal;
     }
 
@@ -373,7 +375,7 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                 continue;
             }
             const uint8_t cost = cost_of(nx, ny);
-            if (cost == kCostLethal || cost == kCostUnknown) {
+            if (cost == kCostLethal || cost == kCostUnknown || cost == kCostReserved) {
                 continue;
             }
             const bool diagonal = (kDx[k] != 0) && (kDy[k] != 0);
@@ -381,8 +383,8 @@ NavError AstarPlanner::plan(const CostmapView& map, const Pose2& start, const Po
                 // 禁止斜穿犄角：两条正交邻格都得能走。
                 const uint8_t side_a = cost_of(nx, cy);
                 const uint8_t side_b = cost_of(cx, ny);
-                if (side_a == kCostLethal || side_a == kCostUnknown || side_b == kCostLethal ||
-                    side_b == kCostUnknown) {
+                if (side_a == kCostLethal || side_a == kCostUnknown || side_a == kCostReserved ||
+                    side_b == kCostLethal || side_b == kCostUnknown || side_b == kCostReserved) {
                     continue;
                 }
             }

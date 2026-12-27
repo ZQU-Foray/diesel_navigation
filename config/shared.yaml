@@ -23,10 +23,6 @@ engine.max_replans: 3
 engine.stall_window_s: 2.0
 # 判停滞的最小推进量（米）。
 engine.stall_progress_m: 0.05
-# 安全自检往前看多久（秒）：按当前指令推演这段路程，看会不会撞上。
-engine.preview_time_s: 0.15
-# 撞上就按这个比例减速（爬行），还不行就零速并重规划。必须落在 (0, 1]。
-engine.creep_scale: 0.25
 # 到点判定的朝向容差（弧度），只在 NavGoal::require_heading 为真时用。
 engine.heading_tolerance: 0.05
 # 膨胀外半径 / 内切半径：越大，规划越愿意离墙远一点（也越不愿意走窄道）。
@@ -103,6 +99,10 @@ pursuit.reduction_ratio_at_high_curvature: 0.5
 #   0.35      最大 0.173 m、平均 0.093 m，总里程反而少 0.15 m。
 # 按实测车体 0.32 重跑（本值 0.35 时）：十组最大 0.185 m，仍 10/10 到达。
 pursuit.lookahead_corner_ratio: 0.35
+# 前视下限与横向偏差的倍数：`L ≥ gain × 横向偏差`。车离线 e、前视 L 时，前视点相对车头的
+# 偏角 ≈ atan(e / L)；L 被拐角压到 0.15 m 而 e 有 0.28 m 时这个角接近 90°，`vx = v·cos(90°) ≈ 0`，
+# 车只会原地打转（2026-12-04 实测）。1.6 倍时同样偏差只给 32°（cos 0.85），一边前进一边收敛。
+pursuit.lookahead_lateral_gain: 1.6
 # 估计曲率时向前 / 向后看的距离（米）。
 pursuit.curvature_forward_dist: 0.7
 # 停止容差（米）：距终点小于它时输出零速。**不是到达判定**（到达由引擎按目标容差判）。
@@ -111,7 +111,7 @@ pursuit.stop_tolerance: 0.15
 pursuit.align_heading_at_goal: false
 # 底盘是不是差速（非全向）。差速车没有横向自由度：打开后控制器把横向分量折成转向，
 # 前向按 cos(航向差) 打折，`vy` 恒为 0。默认 false（历史实测数字全是全向口径）。
-# 哨兵按实车是差速的，在 rmul_2027.yaml 里打开。
+# 哨兵实车是**四个全向轮**（2026-12-08 主人确认），`rmul_2027.yaml` 里保持 false。
 pursuit.differential_drive: false
 # Stanley 控制器（2026-12-02）：打开后不用纯追踪，改为显式修正航向 + 横向偏差。
 # 纯追踪在拐角会切内圈 0.2~0.5 m；Stanley 的横向项会主动把车拽回线上。
@@ -133,6 +133,6 @@ pursuit.rotate_to_heading_omega: 1.2
 pursuit.cost_scaling_dist: 0.60
 pursuit.cost_scaling_min_ratio: 0.35
 # 沿指令弧做车身方块碰撞预演（照 nav2 RPP 的 use_collision_detection）：
-# 0.6 s 能提前看见约 0.54 m；撞了按 1 / 0.75 / 0.5 / 0.25 / 0 逐级降速。
+# 0.6 s 能提前看见约 0.54 m；预演撞上时按「能安全走完的比例」连续缩放速度（不是档位）。
 engine.collision_horizon_s: 0.6
 engine.collision_step_s: 0.1
