@@ -15,6 +15,7 @@
 // 位姿守卫 / 目标守卫的独立测试（集成审计 §5.2、§5.4 的回归）。
 
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include "diesel/nav/nav_guards.hpp"
@@ -157,6 +158,51 @@ void test_goal_custom_frame() {
           "custom map frame accepts arena");
 }
 
+/// 动态障碍输入防护（2026-12-31 review P2）。
+void test_dynamic_obstacle_validation() {
+    using diesel::nav::DynamicObstacle;
+    using diesel::nav::DynamicObstacleOptions;
+    using diesel::nav::sanitize_dynamic_obstacle;
+    const DynamicObstacleOptions options{};
+    DynamicObstacle out;
+
+    // 正常：0.6 × 0.4 m → 取长边一半 = 0.3 m。
+    out = {};
+    check(sanitize_dynamic_obstacle(1.0, 2.0, 0.6, 0.4, options, &out), "valid obstacle accepted");
+    check(out.center.x == 1.0 && out.center.y == 2.0 && out.radius == 0.3,
+          "valid obstacle center/radius filled");
+    check(out.stamp_ns == 0, "sanitize leaves stamp_ns to caller");
+
+    // 尺寸全 0（上游没给）→ 默认半径 0.1 m。
+    out = {};
+    check(sanitize_dynamic_obstacle(0.0, 0.0, 0.0, 0.0, options, &out) && out.radius == 0.1,
+          "zero size uses default radius");
+
+    // 半径正好等于上限 → 仍接受；超过一点 → 丢弃。
+    out = {};
+    check(sanitize_dynamic_obstacle(0.0, 0.0, 2.0, 2.0, options, &out), "radius at max accepted");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 2.001, 2.001, options, &out),
+          "radius above max rejected");
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    check(!sanitize_dynamic_obstacle(nan, 0.0, 0.5, 0.5, options, &out), "NaN centroid x rejected");
+    check(!sanitize_dynamic_obstacle(0.0, nan, 0.5, 0.5, options, &out), "NaN centroid y rejected");
+    check(!sanitize_dynamic_obstacle(inf, 0.0, 0.5, 0.5, options, &out), "Inf centroid x rejected");
+    check(!sanitize_dynamic_obstacle(0.0, -inf, 0.5, 0.5, options, &out),
+          "Inf centroid y rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, nan, 0.5, options, &out), "NaN size x rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, nan, options, &out), "NaN size y rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, inf, options, &out), "Inf size y rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, -0.5, 0.5, options, &out),
+          "negative size x rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, -0.5, options, &out),
+          "negative size y rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 1000.0, 1000.0, options, &out),
+          "huge size rejected");
+    check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, 0.5, options, nullptr), "null out rejected");
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +218,7 @@ int main() {
     test_goal_frame_checked();
     test_goal_stamp_checked();
     test_goal_custom_frame();
+    test_dynamic_obstacle_validation();
 
     if (g_failures != 0) {
         std::printf("%d test(s) failed\n", g_failures);

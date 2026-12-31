@@ -1008,3 +1008,25 @@ Python `test_config_consistency.py` 7/7；clang-format 干净。fuzz（rmul_2027
 **结果**：提交推送到 `origin/feat/gate-wire` 更新 PR #6；**未合入 `dev`**——等 hxsdds / RyanZhangK
 复审（组织 CONTRIBUTING 要求至少 1 人 Review 通过）。PR #4 的守卫内容已被这次合并覆盖；
 PR #5 的提交早已是 #6 的祖先。
+
+**2026-12-31 复审后修正（hxsdds P1）**：`ros/nav_node.hpp` 的 `dynamic_obstacles_topic` 默认值由
+`dynamic_obstacles` 改为 **`localization/dynamic_obstacles`**——与 `diesel_localization` 实际发布一致。
+原默认值只有显式传参 / remap 时才对：`ros/sim_acceptance.py` 一直显式传
+`/diesel/sentry/localization/dynamic_obstacles`，`ros/verify_extra.py` 传 `/obstacles_verify`，默认路径从没被走过。
+同时 `ros/nav_node_acceptance_test.cpp` 新增用例 E（**不传** `dynamic_obstacles_topic`）：在默认话题
+`localization/dynamic_obstacles` 发一条 0.2 m 障碍，断言 `dynamic_obstacle_count()==1` 且起点格
+`costmap().dynamic_cell()` 为真。把默认值临时改回旧名时，E 两条都 FAIL（收到 0 条），改回新默认值后 PASS。
+为验收新增两个只读访问器：`NavNode::dynamic_obstacle_count()`、`NavNode::costmap()`。
+复验：ROS + 定位包 `ctest` 13/13（acceptance 7.82 s）；CI 模式（无定位包）0 警告、12/12；纯 CMake 12/12。
+
+**2026-12-31 复审 P2（动态障碍输入防护）**：`on_dynamic_obstacles` 原来直接用 `centroid` / `size`：
+NaN/Inf 尺寸会落回 0.1 m 或刷满全图，负尺寸被当成 0.1 m，极大半径会把整张图刷成致死；
+极端圆心（1e30）进 `world_to_grid` 的 `int` 转换还是未定义行为。现在改为调用核心库
+`sanitize_dynamic_obstacle()`（`nav_guards.{hpp,cpp}`）：圆心 / 尺寸必须有限；尺寸不得为负；
+等效半径 = 0.5 · max(size.x, size.y)，全 0 时用默认 0.1 m，超过上限 **1.0 m** 丢弃（理由：哨兵半宽
+0.297 m、隧道最窄 0.74 m，半径 > 1 m 会把通道整段封死，只能是上游数据异常）；节点再要求圆心落在
+代价图内（double 边界比较，不进 `int` 转换）。被丢弃的条数用 2 s 节流 WARN 报出。
+测试：`test/nav_guards_test.cpp` 的 `test_dynamic_obstacle_validation()`（正常、size=0 默认半径、NaN/Inf
+圆心和尺寸、负尺寸、超大尺寸、半径上限边界、null out），`nav_node_acceptance_test` 用例 F（8 条混合
+只留 1 条合法；全是异常时动态层清空）。复验：纯 CMake `ctest` 12/12；ROS + 定位包 13/13（acceptance
+8.43 s）；CI 模式 0 警告、12/12。

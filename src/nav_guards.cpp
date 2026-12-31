@@ -14,6 +14,8 @@
 
 #include "diesel/nav/nav_guards.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace diesel {
@@ -104,6 +106,30 @@ GoalVerdict GoalGuard::check(const std::string& frame_id, int64_t stamp_ns, int6
         return GoalVerdict::kRejectStale;
     }
     return GoalVerdict::kAccept;
+}
+
+bool sanitize_dynamic_obstacle(double centroid_x, double centroid_y, double size_x, double size_y,
+                               const DynamicObstacleOptions& options, DynamicObstacle* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    if (!std::isfinite(centroid_x) || !std::isfinite(centroid_y) || !std::isfinite(size_x) ||
+        !std::isfinite(size_y)) {
+        return false;
+    }
+    if (size_x < 0.0 || size_y < 0.0) {
+        return false;
+    }
+    const double half = 0.5 * std::max(size_x, size_y);
+    const double radius = half > 0.0 ? half : options.default_radius;
+    // `!(radius > 0)` / `!(radius <= max)`：同时挡住 NaN 半径和配错的上限。
+    if (!(radius > 0.0) || !(radius <= options.max_radius)) {
+        return false;
+    }
+    out->center = Vec2{centroid_x, centroid_y};
+    out->radius = radius;
+    out->stamp_ns = 0;
+    return true;
 }
 
 } // namespace nav

@@ -128,4 +128,11 @@ Commit: （首次提交）
   + 1 条 ERROR；恢复后重新出速度
 - [x] 压测 seed 2027 ×1000：1000/1000 到达、撞墙 / 蹭墙 0 帧、最差方壳净空 0.025 m、steps 90771、
   replans 0（与并入前 #6 基线逐项一致）
-- [ ] hxsdds / RyanZhangK 复审、合入 `dev`
+- [x] 2026-12-31 review P1（hxsdds）：`dynamic_obstacles_topic` 默认值改 `localization/dynamic_obstacles`
+  （与 `diesel_localization` 一致）；`nav_node_acceptance_test` 新增用例 E（不传 topic 参数）→ 收到 1 条并进动态层；
+  旧默认值下 E 两条 FAIL（反向确认）
+- [x] 复验：ROS + 定位包 `ctest` 13/13（acceptance 7.82 s）；CI 模式（无定位包）0 警告、12/12；纯 CMake 12/12
+- [x] 2026-12-31 review P2：动态障碍 `centroid` / `size` 输入防护——核心 `sanitize_dynamic_obstacle`
+  （NaN/Inf、负尺寸、半径上限 1.0 m 丢弃）+ 节点圆心在图内检查；`nav_guards_test` 单测 +
+  `nav_node_acceptance_test` 用例 F（异常输入）→ 纯 CMake 12/12、ROS + 定位包 13/13、CI 模式 12/12
+- [ ] hxsdds 复审通过、合入 `dev`

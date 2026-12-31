@@ -171,13 +171,14 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 | 订阅 | `odom` | `nav_msgs/Odometry`（取位姿；**暂不接 TF 树**——定位模块还没接） |
 | 订阅 | `goal_pose` | `geometry_msgs/PoseStamped`（RViz 的 2D Goal Pose） |
 | 订阅 | `localization/state` | `diesel_localization_ros/LocalizationState`（**`pose_valid` 是放行条件**，见下） |
-| 订阅 | `dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray`（进代价图动态层） |
+| 订阅 | `localization/dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray`（进代价图动态层） |
 | 发布 | `cmd_vel` | `geometry_msgs/Twist`（`vx`/`vy`/`omega`） |
 | 发布 | `nav/status` | `diagnostic_msgs/DiagnosticStatus`（只在"能用/不能用"翻转时一条） |
 
 参数：`params_file`、`robot_file`、`regions_file`、`path_topic`、`control_rate`（默认 20 Hz），以及
 `pose_timeout`（0.25 s）、`health_timeout`（0.5 s）、`goal_max_age`（0.5 s）、`map_frame`（`map`）、
-`localization_state_topic`、`dynamic_obstacles_topic`。
+`localization_state_topic`（默认 `localization/state`）、`dynamic_obstacles_topic`（默认 `localization/dynamic_obstacles`）。
+这两个默认值就是 `diesel_localization` 发布的话题名（相对名）；与定位节点放在同一命名空间（如 `/diesel/sentry`）即可直接收到，不需要 remap。
 **`control_rate` 必须在 2–100 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.hpp` 里 `dt` 的上限），
 而一条速度指令在下一拍之前一直有效。周期比这个窗口长，多出来的那段就没人看过——
 2026-12-15 review 实测 1 Hz 时车在 0.876 s 压上侧墙（22 帧接触）。节点会在启动时拒绝范围外的值
@@ -201,8 +202,9 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
    健康消息本身超过 `health_timeout` 也按不可用处理（把“失去消息”和“消息说没事”分开）；
 3. **目标帧**：`goal_pose.header.frame_id` 必须是 `map_frame`，空帧同样拒绝（错帧的线等于另一张地图的线）；
    `stamp` 非零且超过 `goal_max_age` 也拒绝（积压/回放的目标）；`stamp=0` 只警告不拒（RViz 可能不带）；
-4. **动态障碍**：`dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义）；空数组表示“这一帧没有”，
-   过期按 500 ms（`Costmap` 默认 `obstacle_timeout_ns_`）判定。
+4. **动态障碍**：`localization/dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义）；空数组表示“这一帧没有”，
+   过期按 500 ms（`Costmap` 默认 `obstacle_timeout_ns_`）判定。畸形输入（NaN/Inf 的圆心或尺寸、负尺寸、
+   等效半径 > 1 m、圆心不在图上）直接丢弃（`sanitize_dynamic_obstacle`，在 `nav_guards` 里可单测）。
 
 找不到 `diesel_localization_ros` 时节点仍能编（只降级成“只看 odom 新鲜度”），编译输出里会写明用了哪套。
 **目标早于位姿**：`goal_pose` 先到、`odom` 后到也没关系——第一帧位姿到达时会补做挂起目标的规划。

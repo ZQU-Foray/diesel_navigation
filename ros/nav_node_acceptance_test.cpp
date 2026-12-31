@@ -18,6 +18,10 @@
 //   C. frame_id="map" 的目标被接受（出非零速度）
 //   A. 断 odom 后 ≤300 ms 速度归零，并有一条 nav/status ERROR
 //   D. pose_valid=false 后 ≤300 ms 归零并上报；pose_valid=true 后恢复
+//   E. 不传 dynamic_obstacles_topic（默认参数）：发到 localization/dynamic_obstacles 的障碍
+//      能被节点收到并盖进代价图动态层（2026-12-31 review P1：默认值曾写成 dynamic_obstacles）
+//   F. 动态障碍异常输入：NaN/Inf 圆心和尺寸、负尺寸、超大尺寸、图外极端圆心都被丢弃
+//      （2026-12-31 review P2）
 //
 // 为什么放进程内：本机 WSL 的跨进程 DDS 数据面不通（discovery 能看到、消息收不到），
 // 进程内共享同一个 participant，能稳定复现判据；跨进程验收另跑
@@ -26,11 +30,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
+#include "diesel_localization_ros/msg/dynamic_obstacle.hpp"
+#include "diesel_localization_ros/msg/dynamic_obstacle_array.hpp"
 #include "diesel_localization_ros/msg/localization_state.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -70,6 +78,9 @@ class FakeWorld : public rclcpp::Node {
         goal_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("goal_pose", 10);
         state_pub_ = create_publisher<diesel_localization_ros::msg::LocalizationState>(
             "localization/state", 10);
+        // 与 diesel_localization 的实际发布名一致；用例 E 不传 dynamic_obstacles_topic。
+        obstacle_pub_ = create_publisher<diesel_localization_ros::msg::DynamicObstacleArray>(
+            "localization/dynamic_obstacles", 10);
         cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
             "cmd_vel", 50, [this](geometry_msgs::msg::Twist::SharedPtr msg) {
                 const double speed =
@@ -123,6 +134,29 @@ class FakeWorld : public rclcpp::Node {
         goal_pub_->publish(goal);
     }
 
+    /// 在默认话题上原样发一帧动态障碍（不做过滤——异常输入测试用）。
+    void
+    publish_obstacles(const std::vector<diesel_localization_ros::msg::DynamicObstacle>& obstacles) {
+        diesel_localization_ros::msg::DynamicObstacleArray array;
+        array.header.frame_id = "map";
+        array.header.stamp = now();
+        array.obstacles = obstacles;
+        obstacle_pub_->publish(array);
+    }
+
+    /// 在默认话题上发一个方形动态障碍（圆心 + 外包尺寸，和 localization 的字段一致）。
+    void publish_obstacle(double x, double y, double size_x, double size_y) {
+        diesel_localization_ros::msg::DynamicObstacle obstacle;
+        obstacle.centroid.x = x;
+        obstacle.centroid.y = y;
+        obstacle.size.x = size_x;
+        obstacle.size.y = size_y;
+        obstacle.point_count = 1;
+        obstacle.confidence = 1.0;
+        obstacle.mean_residual_m = 0.0;
+        publish_obstacles({obstacle});
+    }
+
     double last_speed() const {
         return last_speed_;
     }
@@ -141,6 +175,7 @@ class FakeWorld : public rclcpp::Node {
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_;
     rclcpp::Publisher<diesel_localization_ros::msg::LocalizationState>::SharedPtr state_pub_;
+    rclcpp::Publisher<diesel_localization_ros::msg::DynamicObstacleArray>::SharedPtr obstacle_pub_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
     rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr status_sub_;
     double last_speed_{0.0};
@@ -355,6 +390,57 @@ int main(int argc, char** argv) {
 
     pump.run(1.2);
     check(world->last_speed() > 1e-3, "D pose_valid=true 后恢复控制");
+
+    // E：默认话题接线（不传 dynamic_obstacles_topic）：障碍发在 localization/dynamic_obstacles，
+    //    应被节点收到并盖进代价图动态层。放在当前车位（已知自由格）上，便于确认对应格。
+    int start_ix = 0;
+    int start_iy = 0;
+    const bool have_start_cell = local_map.world_to_grid(start, &start_ix, &start_iy);
+    world->publish_obstacle(start.x, start.y, 0.2, 0.2);
+    pump.run(0.3);
+    check(have_start_cell && nav->dynamic_obstacle_count() == 1,
+          "E 默认话题 localization/dynamic_obstacles 收到 1 条动态障碍",
+          "条数=" + std::to_string(nav->dynamic_obstacle_count()));
+    check(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy),
+          "E 动态障碍盖进代价图动态层 (start cell)");
+
+    // F：异常输入防护（2026-12-31 review P2）：NaN / Inf 圆心与尺寸、负尺寸、超大尺寸、
+    //    图外极端圆心都要丢弃；一帧混一条合法时只留它，全是异常时动态层清空。
+    const double nan_value = std::numeric_limits<double>::quiet_NaN();
+    const double inf_value = std::numeric_limits<double>::infinity();
+    auto make_bad = [](double x, double y, double sx, double sy) {
+        diesel_localization_ros::msg::DynamicObstacle obstacle;
+        obstacle.centroid.x = x;
+        obstacle.centroid.y = y;
+        obstacle.size.x = sx;
+        obstacle.size.y = sy;
+        return obstacle;
+    };
+    std::vector<diesel_localization_ros::msg::DynamicObstacle> mixed;
+    mixed.push_back(make_bad(start.x, start.y, 0.2, 0.2));       // 合法，用来反证
+    mixed.push_back(make_bad(nan_value, start.y, 0.2, 0.2));     // NaN 圆心
+    mixed.push_back(make_bad(start.x, inf_value, 0.2, 0.2));     // Inf 圆心
+    mixed.push_back(make_bad(start.x, start.y, nan_value, 0.2)); // NaN 尺寸
+    mixed.push_back(make_bad(start.x, start.y, 0.2, inf_value)); // Inf 尺寸
+    mixed.push_back(make_bad(start.x, start.y, -0.2, 0.2));      // 负尺寸
+    mixed.push_back(make_bad(start.x, start.y, 1000.0, 1000.0)); // 超大尺寸
+    mixed.push_back(make_bad(1.0e30, start.y, 0.2, 0.2));        // 图外极端圆心
+    world->publish_obstacles(mixed);
+    pump.run(0.3);
+    check(nav->dynamic_obstacle_count() == 1, "F 异常动态障碍被丢弃（8 条里只剩 1 条合法的）",
+          "条数=" + std::to_string(nav->dynamic_obstacle_count()));
+    check(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy),
+          "F 合法障碍仍进入动态层（异常输入未影响它）");
+
+    std::vector<diesel_localization_ros::msg::DynamicObstacle> bad_only;
+    bad_only.push_back(make_bad(nan_value, nan_value, 0.2, 0.2));
+    bad_only.push_back(make_bad(start.x, start.y, -1.0, -1.0));
+    bad_only.push_back(make_bad(1.0e30, 1.0e30, 0.2, 0.2));
+    world->publish_obstacles(bad_only);
+    pump.run(0.3);
+    check(nav->dynamic_obstacle_count() == 0 &&
+              !(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy)),
+          "F 只有异常输入时动态层清空");
 
     exec.remove_node(nav);
     exec.remove_node(world);

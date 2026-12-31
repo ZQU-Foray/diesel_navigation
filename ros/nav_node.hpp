@@ -36,7 +36,8 @@
 //   goal_max_age             goal_pose 最大年龄（秒），默认 0.5
 //   map_frame                目标必须在这个坐标系里，默认 "map"
 //   localization_state_topic 定位健康话题，默认 "localization/state"
-//   dynamic_obstacles_topic  动态障碍话题，默认 "dynamic_obstacles"
+//   dynamic_obstacles_topic  动态障碍话题，默认 "localization/dynamic_obstacles"
+//                            （diesel_localization 发布的就是这个名字，见其 README）
 //
 // 设计取舍：
 // - 位姿仍吃 odom；`localization/state` 的 `pose_valid` 只当**放行条件**，不改数据源
@@ -106,8 +107,8 @@ class NavNode : public rclcpp::Node {
         pose_timeout_s_ = pose_timeout;
         localization_state_topic_ =
             declare_parameter<std::string>("localization_state_topic", "localization/state");
-        dynamic_obstacles_topic_ =
-            declare_parameter<std::string>("dynamic_obstacles_topic", "dynamic_obstacles");
+        dynamic_obstacles_topic_ = declare_parameter<std::string>("dynamic_obstacles_topic",
+                                                                  "localization/dynamic_obstacles");
         goal_guard_.configure(GoalGuardOptions{declare_parameter<std::string>("map_frame", "map"),
                                                seconds_to_ns(goal_max_age)});
         PoseGuardOptions pose_options;
@@ -226,6 +227,17 @@ class NavNode : public rclcpp::Node {
         watchdog_timer_ = create_wall_timer(
             std::chrono::duration<double>(kWatchdogPollS), [this]() { on_watchdog(); },
             watchdog_group_);
+    }
+
+    /// 最近一帧动态障碍的条数（0 = 空帧 / 还没收到）。
+    /// 只读；进程内验收用它验证「不传 dynamic_obstacles_topic」时的默认话题接线。
+    std::size_t dynamic_obstacle_count() const {
+        return obstacle_count_;
+    }
+
+    /// 当前代价图（只读）。验收用它确认动态障碍确实盖进了代价图动态层。
+    const Costmap& costmap() const {
+        return map_;
     }
 
   private:
@@ -350,22 +362,42 @@ class NavNode : public rclcpp::Node {
 
     /// L3 动态障碍：只取几何（圆心 + 半径），不解释语义（设计 §2.1）。
     /// 过期按"到达时刻 + 500 ms"（Costmap 默认 obstacle_timeout_ns_）处理；空数组回到无动态层。
+    /// 输入防护（2026-12-31 review P2）：NaN/Inf、负尺寸、半径过大、圆心不在图上的一条会被丢弃——
+    /// 一条坏数据不能把整张图刷成致死，极端圆心也不能进 `world_to_grid` 的 int 转换。
     void on_dynamic_obstacles(const diesel_localization_ros::msg::DynamicObstacleArray& msg) {
         const int64_t arrival_ns = steady_now_ns();
         std::vector<DynamicObstacle> obstacles;
         obstacles.reserve(msg.obstacles.size());
+        size_t rejected = 0;
+        const Vec2 origin = map_.origin();
+        const double max_x = origin.x + static_cast<double>(map_.width()) * map_.resolution();
+        const double max_y = origin.y + static_cast<double>(map_.height()) * map_.resolution();
         for (const auto& item : msg.obstacles) {
-            // size 是外包尺寸：取较长边的一半当等效半径，退回默认 0.1 m。
-            const double half = 0.5 * std::max(item.size.x, item.size.y);
+            // size 是外包尺寸：取较长边的一半当等效半径；NaN/Inf/负尺寸/过大半径在守卫里丢掉。
             DynamicObstacle obstacle;
-            obstacle.center = Vec2{item.centroid.x, item.centroid.y};
-            obstacle.radius = half > 0.0 ? half : 0.1;
+            if (!sanitize_dynamic_obstacle(item.centroid.x, item.centroid.y, item.size.x,
+                                           item.size.y, dynamic_obstacle_options_, &obstacle)) {
+                ++rejected;
+                continue;
+            }
+            // 圆心必须在图内：画不到图外，也不让它进 `world_to_grid` 的 int 转换（极大值会溢出）。
+            if (map_.width() <= 0 || map_.height() <= 0 || obstacle.center.x < origin.x ||
+                obstacle.center.x >= max_x || obstacle.center.y < origin.y ||
+                obstacle.center.y >= max_y) {
+                ++rejected;
+                continue;
+            }
             // 与 stamp_obstacles 的 now 同一口径（steady_clock 到达时刻）。
             obstacle.stamp_ns = arrival_ns;
             obstacles.push_back(obstacle);
         }
         map_.stamp_obstacles(obstacles, arrival_ns);
         obstacle_count_ = obstacles.size();
+        if (rejected > 0) {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "丢弃 %zu 条非法动态障碍（NaN/Inf、负尺寸、半径过大或圆心不在图上）", rejected);
+        }
     }
 #endif
 
@@ -609,6 +641,8 @@ class NavNode : public rclcpp::Node {
     bool control_allowed_{true};
     bool health_reported_{false};
     size_t obstacle_count_{0};
+    /// 动态障碍几何的输入防护选项（默认半径 0.1 m / 半径上限 1.0 m，见 `nav_guards.hpp`）。
+    DynamicObstacleOptions dynamic_obstacle_options_{};
 #if DIESEL_NAV_WITH_LOCALIZATION_ROS
     uint8_t localization_state_{0};
     double confidence_{0.0};
