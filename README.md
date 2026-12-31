@@ -193,18 +193,23 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 2026-12-18 review P1 实测旧版（判断在 `on_timer`）2 Hz 要 548–581 ms、20 Hz 要 260–280 ms 才归零，
 现在两种频率都在 250 ms 后的一个轮询周期内（回归用例 `command_guard_test`：20 Hz / 2 Hz 均为 260 ms）。
 `odom` 恢复后自动继续。
+**定位健康失效也走同一看门狗**：`pose_valid=false`、健康消息断流（`health_timeout`）与 `odom` 超时共用
+`PoseGuard`，看门狗每 10 ms 判一次 → 不等控制周期，归零并翻一条 `nav/status` ERROR（2 Hz 实测 16 ms）；
+持续 80 ms 的短暂失效也会被看到（`nav_node_acceptance_test` 用例 I）。
 **四条守卫**（对应 2026-12-08 集成审计 §5.2/§5.4；逻辑在核心库可单测）：
 
 1. **位姿超时**：最后一帧 `odom` 超过 `pose_timeout`（默认 250 ms，与决策侧同口径）→ 停，不再拿旧位姿闭环；
    独立看门狗在 250 ms 后的一个轮询周期内把 `cmd_vel` 归零（见上）。odom 新鲜度按**到达时刻 + `steady_clock`**
    判定，消息自带 stamp 不参与，避免 ROS 时钟域不一致导致误判；
-2. **`pose_valid`**：`localization/state` 的 `pose_valid=false` → **立刻**停，并按“定位失效”发一条 `nav/status` ERROR；
+2. **`pose_valid`**：`localization/state` 的 `pose_valid=false` → **立刻**停（看门狗 10 ms 轮询内，不等控制周期），
+   并按“定位失效”发一条 `nav/status` ERROR；
    健康消息本身超过 `health_timeout` 也按不可用处理（把“失去消息”和“消息说没事”分开）；
 3. **目标帧**：`goal_pose.header.frame_id` 必须是 `map_frame`，空帧同样拒绝（错帧的线等于另一张地图的线）；
    `stamp` 非零且超过 `goal_max_age` 也拒绝（积压/回放的目标）；`stamp=0` 只警告不拒（RViz 可能不带）；
-4. **动态障碍**：`localization/dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义）；空数组表示“这一帧没有”，
-   过期按 500 ms（`Costmap` 默认 `obstacle_timeout_ns_`）判定。畸形输入（NaN/Inf 的圆心或尺寸、负尺寸、
-   等效半径 > 1 m、圆心不在图上）直接丢弃（`sanitize_dynamic_obstacle`，在 `nav_guards` 里可单测）。
+4. **动态障碍**：`localization/dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义）；空数组表示“这一帧没有”。
+   寿命 500 ms（`Costmap` 默认 `obstacle_timeout_ns_`）：有独立 20 ms 过期检查，**消息断流也会清**（不依赖下一条消息）；
+   静态地图更新后，仍没过期的障碍按**原始到达时刻**补盖回动态层。畸形输入（NaN/Inf 的圆心或尺寸、负尺寸、
+   圆心不在图上）丢弃；**等效半径超过 1 m 截断到 1 m**（不整条丢；`sanitize_dynamic_obstacle`，可单测）。
 
 找不到 `diesel_localization_ros` 时节点仍能编（只降级成“只看 odom 新鲜度”），编译输出里会写明用了哪套。
 **目标早于位姿**：`goal_pose` 先到、`odom` 后到也没关系——第一帧位姿到达时会补做挂起目标的规划。

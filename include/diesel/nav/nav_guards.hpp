@@ -153,8 +153,10 @@ class GoalGuard {
 struct DynamicObstacleOptions {
     /// 上游没给尺寸（size 为 0）时的等效半径，默认 0.1 m。
     double default_radius{0.1};
-    /// 等效半径上限，默认 1.0 m：哨兵半宽 0.297 m、RMUL 隧道最窄 0.74 m，
-    /// 一条半径 > 1 m 的「障碍」会把整段通道封死，只能是上游数据异常，按无效丢弃。
+    /// 等效半径上限，默认 1.0 m：哨兵半宽 0.297 m、RMUL 隧道最窄 0.74 m；再大的「障碍」
+    /// 会把整段通道封死，说明上游数据异常。**超过时按上限截断，不是整条丢弃**
+    /// （2026-12-31 review P2：`diesel_localization` 的消息契约并不保证 size 不超过上限，
+    /// 不能因为一条大 cluster 就把障碍整条忽略；截断后仍保留「这里有东西」）。
     double max_radius{1.0};
 };
 
@@ -162,11 +164,11 @@ struct DynamicObstacleOptions {
 ///
 /// 以下情况丢弃（返回 false）：
 /// - 圆心或尺寸不是有限数（NaN / Inf）；
-/// - 尺寸为负（负边长）；
-/// - 等效半径超过 `options.max_radius`（极端值）。
+/// - 尺寸为负（负边长）。
 ///
-/// 尺寸全 0 时用 `options.default_radius`；成功时填 `out->center` / `out->radius`，
-/// `out->stamp_ns` 由调用方填。圆心是否在地图上由调用方再判。
+/// 尺寸全 0 时用 `options.default_radius`；等效半径超过 `options.max_radius` 时截断到上限。
+/// 成功时填 `out->center` / `out->radius`，`out->stamp_ns` 由调用方填。
+/// 圆心是否在地图上由调用方再判。
 bool sanitize_dynamic_obstacle(double centroid_x, double centroid_y, double size_x, double size_y,
                                const DynamicObstacleOptions& options, DynamicObstacle* out);
 

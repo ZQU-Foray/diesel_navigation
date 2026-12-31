@@ -17,11 +17,16 @@
 //   B. frame_id="odom" 的目标被拒（不产生运动）
 //   C. frame_id="map" 的目标被接受（出非零速度）
 //   A. 断 odom 后 ≤300 ms 速度归零，并有一条 nav/status ERROR
-//   D. pose_valid=false 后 ≤300 ms 归零并上报；pose_valid=true 后恢复
+//   D. pose_valid=false 后 ≤100 ms 归零并上报（20 Hz）；pose_valid=true 后恢复
 //   E. 不传 dynamic_obstacles_topic（默认参数）：发到 localization/dynamic_obstacles 的障碍
 //      能被节点收到并盖进代价图动态层（2026-12-31 review P1：默认值曾写成 dynamic_obstacles）
-//   F. 动态障碍异常输入：NaN/Inf 圆心和尺寸、负尺寸、超大尺寸、图外极端圆心都被丢弃
+//   F. 动态障碍异常输入：NaN/Inf 圆心和尺寸、负尺寸、图外极端圆心都被丢弃；
+//      超大尺寸截断到半径上限而不是整条丢弃（2026-12-31 review P2）
+//   G. 静态地图更新后，未过期的动态障碍仍保留（2026-12-31 review P1）
+//   H. 动态障碍生命周期：持续更新保活 / 显式空数组清掉 / 断流 500 ms 自动过期
 //      （2026-12-31 review P2）
+//   I. 2 Hz 控制频率：pose_valid=false 立即归零 + ERROR、80 ms 短失效也归零上报、恢复后重新出速度
+//      （2026-12-31 review P1）
 //
 // 为什么放进程内：本机 WSL 的跨进程 DDS 数据面不通（discovery 能看到、消息收不到），
 // 进程内共享同一个 participant，能稳定复现判据；跨进程验收另跑
@@ -46,6 +51,7 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/qos.hpp"
+#include "rclcpp/rclcpp.hpp"
 
 #include "diesel/nav/grid_map.hpp"
 #include "nav_node.hpp"
@@ -382,7 +388,8 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_for(milliseconds(20));
     }
-    check(zero_after_d >= 0.0 && zero_after_d <= 0.30, "D pose_valid=false 后 ≤300 ms 归零",
+    // 2026-12-31 review P1：断位姿失效接进 10 ms 看门狗后，≤100 ms 必须归零（原 2 Hz 461–481 ms）。
+    check(zero_after_d >= 0.0 && zero_after_d <= 0.10, "D 20 Hz：pose_valid=false 后 ≤100 ms 归零",
           "实测 " + std::to_string(static_cast<int>(zero_after_d * 1000)) + " ms");
     pump.run(0.4);
     check(world->error_status() > status_before_d, "D pose_valid=false 有上报",
@@ -404,8 +411,8 @@ int main(int argc, char** argv) {
     check(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy),
           "E 动态障碍盖进代价图动态层 (start cell)");
 
-    // F：异常输入防护（2026-12-31 review P2）：NaN / Inf 圆心与尺寸、负尺寸、超大尺寸、
-    //    图外极端圆心都要丢弃；一帧混一条合法时只留它，全是异常时动态层清空。
+    // F：异常输入防护（2026-12-31 review P2）：NaN / Inf 圆心与尺寸、负尺寸、图外极端圆心丢弃；
+    //    超大尺寸按半径上限截断（仍有效）。一帧里混 1 条合法 + 1 条超限 → 2 条都进动态层。
     const double nan_value = std::numeric_limits<double>::quiet_NaN();
     const double inf_value = std::numeric_limits<double>::infinity();
     auto make_bad = [](double x, double y, double sx, double sy) {
@@ -423,11 +430,12 @@ int main(int argc, char** argv) {
     mixed.push_back(make_bad(start.x, start.y, nan_value, 0.2)); // NaN 尺寸
     mixed.push_back(make_bad(start.x, start.y, 0.2, inf_value)); // Inf 尺寸
     mixed.push_back(make_bad(start.x, start.y, -0.2, 0.2));      // 负尺寸
-    mixed.push_back(make_bad(start.x, start.y, 1000.0, 1000.0)); // 超大尺寸
+    mixed.push_back(make_bad(start.x, start.y, 1000.0, 1000.0)); // 超大尺寸 → 截断到上限（仍有效）
     mixed.push_back(make_bad(1.0e30, start.y, 0.2, 0.2));        // 图外极端圆心
     world->publish_obstacles(mixed);
     pump.run(0.3);
-    check(nav->dynamic_obstacle_count() == 1, "F 异常动态障碍被丢弃（8 条里只剩 1 条合法的）",
+    check(nav->dynamic_obstacle_count() == 2,
+          "F 异常动态障碍被丢弃（8 条里 2 条有效：合法 + 超限截断）",
           "条数=" + std::to_string(nav->dynamic_obstacle_count()));
     check(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy),
           "F 合法障碍仍进入动态层（异常输入未影响它）");
@@ -442,7 +450,130 @@ int main(int argc, char** argv) {
               !(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy)),
           "F 只有异常输入时动态层清空");
 
+    // G：静态地图更新（只改一格）不能清掉未到 500 ms 的动态障碍（2026-12-31 review P1）。
+    //    注意整段要在 500 ms 寿命内（0.1 + 0.1 s），否则看到的是正常过期而不是被地图更新清掉。
+    world->publish_obstacle(start.x, start.y, 0.2, 0.2);
+    pump.run(0.1);
+    check(nav->dynamic_obstacle_count() == 1 && nav->costmap().dynamic_cell(start_ix, start_iy),
+          "G 动态障碍（刚写入）在动态层");
+    nav_msgs::msg::OccupancyGrid changed = grid;
+    bool flipped = false;
+    for (int iy = 0; iy < static_cast<int>(changed.info.height) && !flipped; ++iy) {
+        for (int ix = 0; ix < static_cast<int>(changed.info.width); ++ix) {
+            if (local_map.cost_at(ix, iy) != diesel::nav::kCostFree) {
+                continue;
+            }
+            diesel::nav::Vec2 world_cell{};
+            if (!local_map.grid_to_world(ix, iy, &world_cell) ||
+                std::hypot(world_cell.x - start.x, world_cell.y - start.y) < 1.0) {
+                continue;
+            }
+            changed.data[static_cast<size_t>(iy) * changed.info.width + static_cast<size_t>(ix)] =
+                100;
+            flipped = true;
+            break;
+        }
+    }
+    world->publish_map(changed);
+    pump.run(0.1);
+    check(flipped && nav->dynamic_obstacle_count() == 1 &&
+              nav->costmap().dynamic_cell(start_ix, start_iy),
+          "G 静态地图更新（改一格）后未过期动态障碍仍在");
+
+    // H：动态障碍生命周期（2026-12-31 review P2）：持续更新保活 / 显式空数组清掉 / 断流自动过期。
+    for (int i = 0; i < 8; ++i) {
+        world->publish_obstacle(start.x, start.y, 0.2, 0.2);
+        pump.run(0.1);
+    }
+    check(nav->dynamic_obstacle_count() == 1 && nav->costmap().dynamic_cell(start_ix, start_iy),
+          "H 持续更新（每 100 ms 一帧，共 0.8 s）→ 动态障碍保活");
+    world->publish_obstacles({});
+    pump.run(0.1);
+    check(nav->dynamic_obstacle_count() == 0 &&
+              !(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy)),
+          "H 显式空数组 → 立即清掉动态层");
+    world->publish_obstacle(start.x, start.y, 0.2, 0.2);
+    pump.run(0.2);
+    check(nav->dynamic_obstacle_count() == 1 && nav->costmap().dynamic_cell(start_ix, start_iy),
+          "H 断流前：动态障碍在");
+    pump.run(0.5);
+    check(nav->dynamic_obstacle_count() == 0 &&
+              !(have_start_cell && nav->costmap().dynamic_cell(start_ix, start_iy)),
+          "H 消息断流 >500 ms → 动态层自动过期（没收到空数组也会清）");
+
     exec.remove_node(nav);
+
+    // I：2 Hz 控制频率（2026-12-31 review P1）：pose_valid=false
+    // 必须立即归零并上报（不等主定时器）；
+    //    80 ms 短失效也要被看门狗看到；恢复后重新出速度。nav2 = 默认参数 + control_rate=2.0。
+    rclcpp::NodeOptions options_2hz;
+    options_2hz.parameter_overrides({rclcpp::Parameter("control_rate", 2.0)});
+    auto nav2 = std::make_shared<diesel::nav::NavNode>(options_2hz);
+    exec.add_node(nav2);
+    world->publish_map(grid);
+    pump.run(0.3);
+    world->publish_goal("map", goal.x, goal.y);
+    pump.run(2.5);
+    check(world->last_speed() > 1e-3, "I 2 Hz 节点就绪并产生运动",
+          "speed=" + std::to_string(world->last_speed()));
+
+    const int status_before_2hz = world->error_status();
+    const auto invalid_2hz = steady_clock::now();
+    double zero_after_2hz = -1.0;
+    const auto deadline_2hz = steady_clock::now() + milliseconds(1000);
+    while (steady_clock::now() < deadline_2hz) {
+        world->publish_odom(start.x, start.y);
+        world->publish_state(false);
+        exec.spin_some();
+        if (steady_clock::now() - invalid_2hz > milliseconds(10) && world->last_speed() <= 1e-3) {
+            zero_after_2hz =
+                duration_cast<milliseconds>(world->last_cmd_time() - invalid_2hz).count() / 1000.0;
+            break;
+        }
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+    check(zero_after_2hz >= 0.0 && zero_after_2hz <= 0.15,
+          "I 2 Hz：pose_valid=false 后 ≤150 ms 归零",
+          "实测 " + std::to_string(static_cast<int>(zero_after_2hz * 1000)) + " ms");
+    pump.run(0.3, true, false);
+    check(world->error_status() > status_before_2hz, "I 2 Hz：pose_valid=false 有 ERROR 上报",
+          "新增 " + std::to_string(world->error_status() - status_before_2hz) + " 条");
+    pump.run(1.5);
+    check(world->last_speed() > 1e-3, "I 2 Hz：pose_valid=true 后恢复控制");
+
+    // 80 ms 短失效：2 Hz 主定时器这期间不一定有拍，看门狗也要看到（零速 + ERROR）。
+    const int status_before_brief = world->error_status();
+    const auto brief_at = steady_clock::now();
+    bool saw_zero = false;
+    double brief_ms = -1.0;
+    while (steady_clock::now() - brief_at < milliseconds(80)) {
+        world->publish_odom(start.x, start.y);
+        world->publish_state(false);
+        exec.spin_some();
+        if (!saw_zero && world->last_speed() <= 1e-3) {
+            saw_zero = true;
+            brief_ms = duration_cast<milliseconds>(world->last_cmd_time() - brief_at).count();
+        }
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+    check(saw_zero, "I 2 Hz：80 ms 短暂 pose_valid=false 期间出现零速",
+          "实测 " + std::to_string(static_cast<int>(brief_ms)) + " ms");
+    const auto restore_at = steady_clock::now();
+    bool recovered = false;
+    while (steady_clock::now() - restore_at < milliseconds(1500)) {
+        world->publish_odom(start.x, start.y);
+        world->publish_state(true);
+        exec.spin_some();
+        if (world->error_status() > status_before_brief && world->last_speed() > 1e-3) {
+            recovered = true;
+            break;
+        }
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+    check(world->error_status() > status_before_brief, "I 2 Hz：短暂失效也上报 nav/status ERROR");
+    check(recovered, "I 2 Hz：短暂失效恢复后重新出速度");
+
+    exec.remove_node(nav2);
     exec.remove_node(world);
     rclcpp::shutdown();
 

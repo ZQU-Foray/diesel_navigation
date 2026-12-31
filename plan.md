@@ -133,6 +133,12 @@ Commit: （首次提交）
   旧默认值下 E 两条 FAIL（反向确认）
 - [x] 复验：ROS + 定位包 `ctest` 13/13（acceptance 7.82 s）；CI 模式（无定位包）0 警告、12/12；纯 CMake 12/12
 - [x] 2026-12-31 review P2：动态障碍 `centroid` / `size` 输入防护——核心 `sanitize_dynamic_obstacle`
-  （NaN/Inf、负尺寸、半径上限 1.0 m 丢弃）+ 节点圆心在图内检查；`nav_guards_test` 单测 +
+  （NaN/Inf、负尺寸丢弃；半径上限 1.0 m）+ 节点圆心在图内检查；`nav_guards_test` 单测 +
   `nav_node_acceptance_test` 用例 F（异常输入）→ 纯 CMake 12/12、ROS + 定位包 13/13、CI 模式 12/12
+- [x] 2026-12-31 第二轮 review P1：`pose_valid=false` 接进独立看门狗（10 ms）→ 立即零速 + ERROR；
+  验收 I：2 Hz 持续失效 16 ms、80 ms 短失效 16 ms、恢复后重新出速度；20 Hz 断言 ≤100 ms（实测 61 ms）
+- [x] 2026-12-31 第二轮 review P1：静态地图更新后按原始到达时刻补盖未过期动态障碍（`sync_dynamic_layer(true)`）；验收 G
+- [x] 2026-12-31 第二轮 review P2：动态障碍断流 500 ms 自动过期（20 ms 独立定时器）；验收 H（持续更新 / 空数组 / 断流）
+- [x] 2026-12-31 第二轮 review P2：半径超 1 m 由整条丢弃改为截断到上限（接口契约不保证 size 上限）；单测 + 验收 F 更新
+- [x] 复验：纯 CMake 12/12；ROS + 定位包 13/13（acceptance 15.11 s）；CI 模式 0 警告、12/12
 - [ ] hxsdds 复审通过、合入 `dev`

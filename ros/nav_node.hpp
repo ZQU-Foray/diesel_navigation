@@ -88,7 +88,8 @@ constexpr int64_t kNanosPerSecond = 1'000'000'000;
 
 class NavNode : public rclcpp::Node {
   public:
-    NavNode() : rclcpp::Node("diesel_navigation") {
+    explicit NavNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions())
+        : rclcpp::Node("diesel_navigation", options) {
         params_file_ = declare_parameter<std::string>("params_file", "");
         robot_file_ = declare_parameter<std::string>("robot_file", "");
         regions_file_ = declare_parameter<std::string>("regions_file", "");
@@ -227,6 +228,11 @@ class NavNode : public rclcpp::Node {
         watchdog_timer_ = create_wall_timer(
             std::chrono::duration<double>(kWatchdogPollS), [this]() { on_watchdog(); },
             watchdog_group_);
+        // 动态障碍消息断流后的独立过期检查：消息停了也要在 500 ms 后把动态层清掉
+        // （2026-12-31 review P2：以前只有收到下一条障碍消息时才会过滤过期）。
+        obstacle_expiry_timer_ = create_wall_timer(
+            std::chrono::duration<double>(kObstacleExpiryPollS),
+            [this]() { on_obstacle_expiry_timer(); }, control_group_);
     }
 
     /// 最近一帧动态障碍的条数（0 = 空帧 / 还没收到）。
@@ -315,6 +321,9 @@ class NavNode : public rclcpp::Node {
         has_map_ = true;
         RCLCPP_INFO(get_logger(), "地图就绪：%d x %d，%.3f m/格", map_.width(), map_.height(),
                     map_.resolution());
+        // 静态图重建（init + set_layer）会丢掉动态层：把仍在有效期内的动态障碍按原始到达时刻补回来
+        // （2026-12-31 review P1：以前地图一更新，未到 500 ms 的障碍也会立即消失）。
+        sync_dynamic_layer(true);
         if (!external_mode_ && has_goal_ && has_pose_) {
             replan();
         }
@@ -330,9 +339,9 @@ class NavNode : public rclcpp::Node {
         // 位姿新鲜度用到达时刻 + steady_clock（与 CommandGuard/看门狗同一时钟；消息 stamp 不参与，
         // 避免仿真/回放时 ROS 时钟与系统时钟域不一致导致误判）。目标 stamp 的校验在 GoalGuard 里。
         const int64_t arrival_ns = steady_now_ns();
-        pose_guard_.on_odom(arrival_ns);
         {
             std::lock_guard<std::mutex> lock(cmd_mutex_);
+            pose_guard_.on_odom(arrival_ns);
             command_guard_.on_odom(arrival_ns);
         }
         // 目标比第一帧位姿先到：on_goal/on_map 都会因为"还缺位姿"跳过规划，这里补一次。
@@ -349,7 +358,11 @@ class NavNode : public rclcpp::Node {
 #if DIESEL_NAV_WITH_LOCALIZATION_ROS
     /// L3 定位健康：pose_valid 是导航消费位姿的唯一放行条件（见 LocalizationState.msg 契约）。
     void on_localization_state(const diesel_localization_ros::msg::LocalizationState& msg) {
-        pose_guard_.on_health(msg.pose_valid, steady_now_ns());
+        {
+            // 看门狗线程也会读 PoseGuard（10 ms 轮询），与主线程共用 cmd_mutex_。
+            std::lock_guard<std::mutex> lock(cmd_mutex_);
+            pose_guard_.on_health(msg.pose_valid, steady_now_ns());
+        }
         localization_state_ = msg.state;
         confidence_ = msg.confidence;
         if (!msg.pose_valid) {
@@ -362,8 +375,9 @@ class NavNode : public rclcpp::Node {
 
     /// L3 动态障碍：只取几何（圆心 + 半径），不解释语义（设计 §2.1）。
     /// 过期按"到达时刻 + 500 ms"（Costmap 默认 obstacle_timeout_ns_）处理；空数组回到无动态层。
-    /// 输入防护（2026-12-31 review P2）：NaN/Inf、负尺寸、半径过大、圆心不在图上的一条会被丢弃——
-    /// 一条坏数据不能把整张图刷成致死，极端圆心也不能进 `world_to_grid` 的 int 转换。
+    /// 输入防护（2026-12-31 review P2）：NaN/Inf 圆心或尺寸、负尺寸、圆心不在图上的一条会被丢弃；
+    /// 等效半径超过上限的截断到上限（不整条丢：定位契约不对 size 作上限保证）。
+    /// 最近一帧有效障碍与到达时刻记住（`dynamic_obstacles_`），静态图更新后补盖、断流时由独立定时器过期。
     void on_dynamic_obstacles(const diesel_localization_ros::msg::DynamicObstacleArray& msg) {
         const int64_t arrival_ns = steady_now_ns();
         std::vector<DynamicObstacle> obstacles;
@@ -393,10 +407,12 @@ class NavNode : public rclcpp::Node {
         }
         map_.stamp_obstacles(obstacles, arrival_ns);
         obstacle_count_ = obstacles.size();
+        dynamic_obstacles_ = obstacles;
+        dynamic_obstacles_expire_ns_ = obstacles.empty() ? 0 : arrival_ns + kObstacleTimeoutNs;
         if (rejected > 0) {
-            RCLCPP_WARN_THROTTLE(
-                get_logger(), *get_clock(), 2000,
-                "丢弃 %zu 条非法动态障碍（NaN/Inf、负尺寸、半径过大或圆心不在图上）", rejected);
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                 "丢弃 %zu 条非法动态障碍（NaN/Inf、负尺寸或圆心不在图上）",
+                                 rejected);
         }
     }
 #endif
@@ -471,12 +487,13 @@ class NavNode : public rclcpp::Node {
     }
 
     /// 位姿能不能用的唯一熔断：odom 超时 / pose_valid / 健康超时（PoseGuard）。
-    bool pose_allowed(std::string* reason) {
-        return pose_guard_.allow(steady_now_ns(), reason);
+    /// **调用方须持有 `cmd_mutex_`**：看门狗线程（10 ms）也会判它（2026-12-31 review P1）。
+    bool pose_allowed_locked(int64_t now_ns, std::string* reason) const {
+        return pose_guard_.allow(now_ns, reason);
     }
 
-    /// "能用/不能用"翻转时发一条诊断，不刷屏。
-    void report_health(bool allowed, const std::string& reason) {
+    /// "能用/不能用"翻转时发一条诊断，不刷屏。调用方须持有 `cmd_mutex_`。
+    void report_health_locked(bool allowed, const std::string& reason) {
         if (allowed == control_allowed_ && health_reported_) {
             return;
         }
@@ -524,10 +541,15 @@ class NavNode : public rclcpp::Node {
         has_last_tick_ = true;
 
         // 位姿守卫（PR #4）：odom 超时 / pose_valid=false / 健康超时 → 不闭环、按零速发。
-        // 断流归零另外由独立看门狗兜底（CommandGuard）；这里只是不让主循环拿旧位姿算指令。
+        // 立即归零与翻转上报在独立看门狗里（10 ms 轮询，不受控制周期限制；2026-12-31 review P1）；
+        // 这里再判一遍，只是不让主循环拿旧位姿算指令。
         std::string pose_reason;
-        const bool allowed = pose_allowed(&pose_reason);
-        report_health(allowed, pose_reason);
+        bool allowed = false;
+        {
+            std::lock_guard<std::mutex> lock(cmd_mutex_);
+            allowed = pose_allowed_locked(steady_now_ns(), &pose_reason);
+            report_health_locked(allowed, pose_reason);
+        }
         if (!allowed && has_goal_) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "位姿不可用：%s",
                                  pose_reason.c_str());
@@ -573,6 +595,10 @@ class NavNode : public rclcpp::Node {
     /// 位姿（odom）最长允许不更新多久（秒）的默认值：250 ms 是决策侧/PR #4 `PoseGuard` 的同口径
     /// （20 Hz × 5 帧）。超了就零速，不拿冻结位姿闭环。
     static constexpr double kPoseTimeoutS = 0.25;
+    /// 动态障碍断流过期检查周期（秒）：障碍寿命 500 ms，20 ms 查一次足够。
+    static constexpr double kObstacleExpiryPollS = 0.02;
+    /// 动态障碍寿命（ns）= Costmap 默认 `obstacle_timeout_ns_`（500 ms）。
+    static constexpr int64_t kObstacleTimeoutNs = 500'000'000;
 
     /// 发布本拍指令，并记下"最迟什么时候必须被刷新"。
     void publish_cmd(const geometry_msgs::msg::Twist& cmd, double dt) {
@@ -583,13 +609,63 @@ class NavNode : public rclcpp::Node {
         cmd_pub_->publish(cmd);
     }
 
-    /// 看门狗（另一个线程）：
-    /// 1. 主循环超过 `dt + 余量` 没刷新指令 → 把 `cmd_vel` 归零（2026-12-15 review P0）；
-    /// 2. odom 断流超过 250 ms → **立刻**归零，不等下一拍（2026-12-18 review P1：
-    ///    原来断流判断只在 `on_timer` 里，最低 2 Hz 时实测 548–581 ms 才归零）。
+    /// 让代价图的动态层与「最近一帧有效障碍 + 到达时刻」对齐。只从控制回调组调用
+    /// （`on_map` / `on_obstacle_expiry_timer`，两者与 `on_timer` 互斥，`map_` 不会并发写）。
+    /// @param restamp 静态图刚重建（`set_layer` 丢掉了动态层）→ 有效期内的障碍要重新盖一遍；
+    ///                false → 只做断流过期检查（没过期不碰代价图，免得白白涨 `content_version`）。
+    void sync_dynamic_layer(bool restamp) {
+        if (dynamic_obstacles_.empty()) {
+            dynamic_obstacles_expire_ns_ = 0;
+            return;
+        }
+        const int64_t now = steady_now_ns();
+        if (now >= dynamic_obstacles_expire_ns_) {
+            // 到期 / 消息断流：清掉动态层，忘掉这批障碍。
+            dynamic_obstacles_.clear();
+            dynamic_obstacles_expire_ns_ = 0;
+            obstacle_count_ = 0;
+            map_.stamp_obstacles({}, now);
+            return;
+        }
+        if (restamp) {
+            // 保留原始 `stamp_ns`（到达时刻）：stamp_obstacles 用 "now - stamp <= 500 ms" 判活。
+            map_.stamp_obstacles(dynamic_obstacles_, now);
+            obstacle_count_ = dynamic_obstacles_.size();
+        }
+    }
+
+    /// 动态障碍消息断流时的独立过期检查（20 ms；2026-12-31 review P2：
+    /// 以前只发一帧然后停发，超过 500 ms 障碍还在，只有显式空数组才清）。
+    void on_obstacle_expiry_timer() {
+        sync_dynamic_layer(false);
+    }
+
+    /// 看门狗（另一个线程，10 ms 轮询）：
+    /// 1. 位姿守卫（PoseGuard）不可用（odom 超时 / pose_valid=false / 健康断流）→
+    /// **立刻**归零并上报，
+    ///    不等下一拍（2026-12-31 review P1：2 Hz 下原来要 461–481 ms，80 ms 短失效甚至没反应）；
+    /// 2. 主循环超过 `dt + 余量` 没刷新指令 → 归零（2026-12-15 review P0）；
+    /// 3. odom 断流超过 `pose_timeout` → 归零（2026-12-18 review P1）。
     void on_watchdog() {
         const int64_t now = steady_now_ns();
         std::lock_guard<std::mutex> lock(cmd_mutex_);
+        std::string pose_reason;
+        const bool allowed = pose_allowed_locked(now, &pose_reason);
+        report_health_locked(allowed, pose_reason);
+        if (!allowed) {
+            if (!pose_stop_sent_) {
+                // 位姿失效立刻归零：同时清掉 CommandGuard 的 deadline / 非零标记，下面 poll
+                // 不再重复报。
+                geometry_msgs::msg::Twist zero{};
+                command_guard_.on_publish(now, 0.0, false);
+                cmd_pub_->publish(zero);
+                pose_stop_sent_ = true;
+                RCLCPP_WARN(get_logger(), "位姿不可用（%s）：看门狗把 cmd_vel 归零（不等控制周期）",
+                            pose_reason.c_str());
+            }
+        } else {
+            pose_stop_sent_ = false;
+        }
         const CommandGuard::Trigger trigger = command_guard_.poll(now);
         if (trigger == CommandGuard::Trigger::kNone) {
             return;
@@ -640,7 +716,13 @@ class NavNode : public rclcpp::Node {
     bool external_mode_{false};
     bool control_allowed_{true};
     bool health_reported_{false};
+    /// 看门狗在「位姿不可用」时是否已经发过零速（防每 10 ms 重复发）；受 `cmd_mutex_` 保护。
+    bool pose_stop_sent_{false};
     size_t obstacle_count_{0};
+    /// 最近一帧有效动态障碍（带到达时刻）：静态图更新后补盖 / 断流过期用。控制回调组内访问。
+    std::vector<DynamicObstacle> dynamic_obstacles_;
+    /// 这批动态障碍的到期时刻（steady_clock ns = 到达时刻 + kObstacleTimeoutNs）；0 = 当前没有。
+    int64_t dynamic_obstacles_expire_ns_{0};
     /// 动态障碍几何的输入防护选项（默认半径 0.1 m / 半径上限 1.0 m，见 `nav_guards.hpp`）。
     DynamicObstacleOptions dynamic_obstacle_options_{};
 #if DIESEL_NAV_WITH_LOCALIZATION_ROS
@@ -663,6 +745,8 @@ class NavNode : public rclcpp::Node {
     rclcpp::CallbackGroup::SharedPtr control_group_;
     rclcpp::CallbackGroup::SharedPtr watchdog_group_;
     rclcpp::TimerBase::SharedPtr watchdog_timer_;
+    /// 动态障碍断流过期检查（控制回调组，20 ms；2026-12-31 review P2）。
+    rclcpp::TimerBase::SharedPtr obstacle_expiry_timer_;
     /// 看门狗共享状态（`CommandGuard`：最近 odom 时刻 / 指令刷新期限 / 是否非零）。
     /// 主线程与看门狗线程都会读写，统一由 `cmd_mutex_` 保护。
     std::mutex cmd_mutex_;

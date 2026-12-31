@@ -121,11 +121,13 @@ bool sanitize_dynamic_obstacle(double centroid_x, double centroid_y, double size
         return false;
     }
     const double half = 0.5 * std::max(size_x, size_y);
-    const double radius = half > 0.0 ? half : options.default_radius;
-    // `!(radius > 0)` / `!(radius <= max)`：同时挡住 NaN 半径和配错的上限。
-    if (!(radius > 0.0) || !(radius <= options.max_radius)) {
+    const double raw_radius = half > 0.0 ? half : options.default_radius;
+    // 半径非正（default_radius 配错）或上限配置非法 → 丢弃；超上限 → 截断到上限（2026-12-31 review
+    // P2）。
+    if (!(raw_radius > 0.0) || !(options.max_radius > 0.0)) {
         return false;
     }
+    const double radius = std::min(raw_radius, options.max_radius);
     out->center = Vec2{centroid_x, centroid_y};
     out->radius = radius;
     out->stamp_ns = 0;

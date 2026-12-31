@@ -178,11 +178,13 @@ void test_dynamic_obstacle_validation() {
     check(sanitize_dynamic_obstacle(0.0, 0.0, 0.0, 0.0, options, &out) && out.radius == 0.1,
           "zero size uses default radius");
 
-    // 半径正好等于上限 → 仍接受；超过一点 → 丢弃。
+    // 半径正好等于上限 → 接受；略超 / 很大 → 截断到上限（不是丢弃；2026-12-31 review P2）。
     out = {};
-    check(sanitize_dynamic_obstacle(0.0, 0.0, 2.0, 2.0, options, &out), "radius at max accepted");
-    check(!sanitize_dynamic_obstacle(0.0, 0.0, 2.001, 2.001, options, &out),
-          "radius above max rejected");
+    check(sanitize_dynamic_obstacle(0.0, 0.0, 2.0, 2.0, options, &out) && out.radius == 1.0,
+          "radius at max accepted");
+    out = {};
+    check(sanitize_dynamic_obstacle(0.0, 0.0, 2.001, 2.001, options, &out) && out.radius == 1.0,
+          "radius above max clamped to max");
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
@@ -198,8 +200,9 @@ void test_dynamic_obstacle_validation() {
           "negative size x rejected");
     check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, -0.5, options, &out),
           "negative size y rejected");
-    check(!sanitize_dynamic_obstacle(0.0, 0.0, 1000.0, 1000.0, options, &out),
-          "huge size rejected");
+    out = {};
+    check(sanitize_dynamic_obstacle(0.0, 0.0, 1000.0, 1000.0, options, &out) && out.radius == 1.0,
+          "huge size clamped to max");
     check(!sanitize_dynamic_obstacle(0.0, 0.0, 0.5, 0.5, options, nullptr), "null out rejected");
 }
 

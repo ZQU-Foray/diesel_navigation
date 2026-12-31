@@ -1023,10 +1023,35 @@ PR #5 的提交早已是 #6 的祖先。
 NaN/Inf 尺寸会落回 0.1 m 或刷满全图，负尺寸被当成 0.1 m，极大半径会把整张图刷成致死；
 极端圆心（1e30）进 `world_to_grid` 的 `int` 转换还是未定义行为。现在改为调用核心库
 `sanitize_dynamic_obstacle()`（`nav_guards.{hpp,cpp}`）：圆心 / 尺寸必须有限；尺寸不得为负；
-等效半径 = 0.5 · max(size.x, size.y)，全 0 时用默认 0.1 m，超过上限 **1.0 m** 丢弃（理由：哨兵半宽
-0.297 m、隧道最窄 0.74 m，半径 > 1 m 会把通道整段封死，只能是上游数据异常）；节点再要求圆心落在
+等效半径 = 0.5 · max(size.x, size.y)，全 0 时用默认 0.1 m，超过上限 **1.0 m** 按上限截断（同日第二轮复审
+改为截断，见下；理由：哨兵半宽 0.297 m、隧道最窄 0.74 m，半径 > 1 m 会把通道整段封死，只能是上游数据异常）；
+节点再要求圆心落在
 代价图内（double 边界比较，不进 `int` 转换）。被丢弃的条数用 2 s 节流 WARN 报出。
 测试：`test/nav_guards_test.cpp` 的 `test_dynamic_obstacle_validation()`（正常、size=0 默认半径、NaN/Inf
 圆心和尺寸、负尺寸、超大尺寸、半径上限边界、null out），`nav_node_acceptance_test` 用例 F（8 条混合
-只留 1 条合法；全是异常时动态层清空）。复验：纯 CMake `ctest` 12/12；ROS + 定位包 13/13（acceptance
+2 条有效：合法 + 超限截断；全是异常时动态层清空）。复验：纯 CMake `ctest` 12/12；ROS + 定位包 13/13（acceptance
 8.43 s）；CI 模式 0 警告、12/12。
+
+**2026-12-31 第二轮复审（hxsdds，`d9cadf5` 复测）**：P1×2 + P2×2 全部修。
+
+1. **P1 · `pose_valid=false` 不能立即停车**：原来健康回调只更新 `PoseGuard`，归零与 `nav/status` 翻转要等 `on_timer`，
+   2 Hz 实测 461–481 ms；80 ms 短失效完全看不到。现在把 `PoseGuard::allow()` 也接进独立看门狗（10 ms 轮询）：
+   `!allowed` 时**立即**发零速 + `command_guard_.on_publish(now, 0, false)`（清 deadline / 非零标记，防 poll 重复）
+   + 翻转上报；`PoseGuard` 的读写与 `control_allowed_` / `health_reported_` 统一由 `cmd_mutex_` 保护（`on_odom` /
+   `on_localization_state` / `on_timer` / `on_watchdog`）。实测：2 Hz 持续失效 **16 ms** 归零 + 1 条 ERROR；80 ms 短失效
+   **16 ms** 出现零速、有 ERROR，恢复后重新出速度；20 Hz 断言 ≤100 ms（实测 61 ms）。`NavNode` 构造函数改为可传
+   `NodeOptions`（验收用 `parameter_overrides` 建 2 Hz 节点）。
+2. **P1 · 静态地图更新清除未过期动态障碍**：记住最近一帧有效障碍（含原始到达时刻 `dynamic_obstacles_`，到期时刻
+   `dynamic_obstacles_expire_ns_`）；`on_map` 在 `set_layer` 之后 `sync_dynamic_layer(true)` 把仍在 500 ms 寿命内的
+   障碍按原 stamp 重新盖上（`stamp_obstacles` 自己按 `now - stamp ≤ 500 ms` 过滤）。验收 G：写入障碍 → 改一格地图 →
+   0.1 s 后障碍仍在动态层。
+3. **P2 · 动态障碍消息断流不过期**：加 20 ms 的 `obstacle_expiry_timer_`（控制回调组，与 `on_timer` 互斥），
+   到达 `arrival + 500 ms` 时 `stamp_obstacles({}, now)` 清动态层并置 `obstacle_count_=0`（`sync_dynamic_layer(false)`
+   没过期不碰代价图，避免白涨 `content_version`）。验收 H：每 100 ms 更新共 0.8 s 保活；显式空数组立即清；
+   断流 >500 ms 自动清。
+4. **P2 · 半径上限与接口契约**：`diesel_localization` 的 `DynamicObstacle.size` 没有 ≤ 上限的契约保证，所以
+   不再整条丢弃超限障碍：`sanitize_dynamic_obstacle()` 对等效半径超过 `max_radius`（默认 1.0 m）的**截断到上限**
+   （NaN/Inf、负尺寸仍丢弃）。单测改为“略超 / 1000 m → 半径 1.0 且接受”；验收 F 的 1000×1000 条仍有效（8 条里 2 条有效）。
+
+复验：纯 CMake `ctest` **12/12**；ROS + 定位包 `ctest` **13/13**（`nav_node_acceptance_test` 15.11 s，B/C/A/D/E/F/G/H/I 全 PASS）；
+CI 模式（无定位包）0 警告、12/12。README 同步。
