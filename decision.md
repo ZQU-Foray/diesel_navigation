@@ -919,3 +919,92 @@ ASan+UBSan 10/10；行为回归：60 组随机任务 CSV md5 与上一版一致�
 **验证**：Release ctest 11/11（新增 4 条用例：lookahead_lateral_gain 接线、reserved 254、NaN yaw、参数拒绝）；ASan+UBSan 11/11；
 Python `test_config_consistency.py` 7/7；clang-format 干净。fuzz（rmul_2027 配置，`nav_region_fuzz`）种子 2027 / 2028 各 1000：
 **reached 1000/1000、hit 0、graze 0、min_clear 0.025、error 0**；种子 2027 的总步数 90771 与改前逐字节相同 —— 本轮不改行为基线。
+
+---
+
+## 2026-12-09 · 导航侧四条守卫：位姿超时 / pose_valid / 目标帧 / 动态障碍
+
+**背景**：2026-12-08 组织集成审计（Discussion #15，§1.3 P-2、§5.2、§5.4）点给导航组四条：
+只订 map/odom/goal_pose、不读 `pose_valid`、不校验 `frame_id`/`stamp`、`has_pose_` 永不复位、
+不读障碍物。实测反例：`frame_id:"odom"` 的目标 60/60 全被接受并按地图系执行；断 odom 后
+60/60 仍出非零速度、13 s 内无任何失效上报。
+
+**决定**：
+
+1. **`pose_valid` 是唯一放行条件**。订阅 `diesel_localization_ros/LocalizationState`，
+   `pose_valid=false` → 立刻停（不等超时），并按"定位失效"发一条 `nav/status`（DiagnosticStatus）。
+   依据：`LocalizationState.msg` 的契约原文「只有本字段为 true 时才允许消费 pose」。
+2. **位姿超时 250 ms**，与决策侧同口径。每周期由 `PoseGuard::allow()` 按到达时刻判定新鲜度
+   （`has_pose_` 只表示"收到过 odom"，不再当"位姿还新鲜"用）。为什么是 250 ms：20 Hz 控制 × 5 帧，
+   允许丢 5 帧，再长就等于拿旧位姿闭环。
+3. **目标帧必须是 `map`**（可配），空帧名同样拒绝；`stamp` 非零且超过 500 ms 也拒绝。
+   为什么不能"宽容"：错帧的目标是另一张地图上的坐标，规划出来的线比撞墙更难查。
+4. **动态障碍只取几何**：`DynamicObstacleArray` → `Costmap::stamp_obstacles`（圆心 + 半边长），
+   语义（敌我）不在这里判断，按设计 §2.1 归 vision/decision。
+5. **两套依赖都做成可选**：找不到 `diesel_localization_ros` 就退化为"只看 odom 新鲜度"，
+   编译输出写明走了哪套。这样纯 CMake 构建与没有 L3 的环境都不会被拖死。
+
+**不采用的方案**：
+
+- 只改 README 不改代码（审计要的是运行时行为，文档改不动 60/60 的实测）；
+- 把 `pose` 数据源也从 odom 换成 `LocalizationState`（本仓 README 写明"暂不接 TF"，换数据源
+  是另一件事，且会和 TF 树一起返工）；
+- 在节点里 inline 写判断（会绕过 `-Werror` 之外的单元测试；抽成 `PoseGuard`/`GoalGuard` 才能
+  在 CI 里跑，见 `test/nav_guards_test.cpp`）。
+
+**代价**：`goal_pose` 不带 `stamp` 时只警告不拒（RViz 可能不带），这条留了口子；
+`nav/status` 只在翻转时发一条，不做周期心跳。
+
+**验收**：`nav_node_acceptance_test`（进程内，见下）8/8 通过——帧错目标 0 运动、断 odom 248 ms
+归零且有 1 条 ERROR、`pose_valid=false` 64 ms 归零、恢复后重新出速度。
+为什么放进程内：本机 WSL 的跨进程 DDS 数据面不通（discovery 能看到端点、消息收不到，
+自带 `demo_nodes_cpp talker` + `ros2 topic echo` 也一样），进程内共享同一 participant 才稳定复现。
+
+---
+
+## 2026-12-31 · 守卫并入 `feat/gate-wire`（PR #4 → PR #6）
+
+**背景**：PR #4（`fix/integration-guards`）与 PR #6（`feat/gate-wire`）各自从 `dev` 分出。
+#6 的 `nav_node` 没有 `pose_valid` / 动态障碍 / 目标帧校验；两支直接合并会在 6 个文件冲突
+（`CMakeLists.txt`、`README.md`、`decision.md`、`ros/nav_node.cpp`、`src/costmap.cpp`、`tree.md`）。
+2026-12-31 在 `feat/gate-wire` 上新开 `feat/gate-wire-guards`，把 #4 `--no-ff` 合入，人工解冲突后
+推回 `origin/feat/gate-wire` 更新 PR #6。
+
+**冲突怎么解**：
+
+- `src/costmap.cpp`（及 `costmap.hpp`）取 **#6 版本**：#6 已有实例号 `content_version`、批量
+  `set_layer`、带 `now` 的 `stamp_obstacles()`、默认 500 ms 超时与 `obstacle_free_costs_` 快照；
+  #4 分支上的动态层是更旧的实现。守卫改用 `stamp_obstacles`，`now` 传到达时刻（`steady_clock`）。
+- `ros/nav_node.{hpp,cpp}`：以 #6 单文件节点为底拆成 `nav_node.hpp`（类）+ `nav_node.cpp`（入口），
+  保留 #6 的 `CommandGuard` 独立看门狗、实测 `dt` 及 `[0.01, 0.50]` 夹取、外部路径模式、
+  地图指纹去重、`control_rate` 校验；叠加 #4 的 `PoseGuard` / `GoalGuard`、`localization/state`、
+  `dynamic_obstacles`、`nav/status`。odom 新鲜度 / 健康超时用到达时刻 + `steady_clock`
+  （与 `CommandGuard` / 看门狗同钟域）；目标 `frame_id` / `stamp` 仍用 ROS 时间。
+  `health_required` 只在编译时找到 `diesel_localization_ros` 才为 true。
+- `CMakeLists.txt`：核心库同时编 `src/gate_align.cpp` 与 `src/nav_guards.cpp`；测试 12 项；ROS 段用
+  #4 的扩展（`diagnostic_msgs`、`diesel_localization_ros` 可选，新增 `nav_node_acceptance_test`），
+  并保留 #6 的 `nav_align_fuzz` / `nav_region_fuzz`。
+- 文档：README 合并参数表与四条守卫；tree 同时列 `nav_node.hpp`、`nav_node_acceptance_test.cpp`
+  与 #6 的 `smoke_nav_node.py`；plan 保留 M4.6 / M4.7 与守卫段。
+- 顺手修正：#4 的节点把 `stamp=0` 先换成 `now` 再进 `GoalGuard`，"无时间戳只警告"分支永远走不到；
+  改为原样传 0，由 `GoalGuard` 返回 `kAcceptUnknownStamp`（警告但接受），与 README 一致。
+
+**复验（2026-12-31，WSL Ubuntu 22.04，新建构建目录）**：
+
+| 构建 | 结果 |
+|---|---|
+| 纯 CMake Release（无 ROS） | `ctest` **12/12** |
+| ROS Humble + `diesel_localization_ros` | `ctest` **13/13**（含 `nav_node_acceptance_test`，约 7.5 s） |
+| CI 模式（只 source ROS，无定位包） | `localization=0`，编译 0 警告，`ctest` 12/12 |
+
+`nav_node_acceptance_test` 8 条全 PASS（两次运行）：错帧目标 0 运动；正确帧目标产生运动；
+断 odom **240–248 ms** 归零 + 1 条 `nav/status` ERROR、恢复后重新出速度；`pose_valid=false`
+**40–60 ms** 归零 + 1 条 ERROR、恢复后重新出速度。
+
+压测（`nav_region_fuzz`，2027 真图 + 区域表 + `shared.yaml` / `rmul_2027.yaml`，seed 2027 ×1000）：
+1000/1000 到达、撞墙 0 帧、蹭墙 0 帧、最差方壳净空 0.025 m、steps 90771、replans 0、rc=0，
+与并入前 #6（019d60e）逐项一致（核心规划 / 控制代码未改）。
+
+**结果**：提交推送到 `origin/feat/gate-wire` 更新 PR #6；**未合入 `dev`**——等 hxsdds / RyanZhangK
+复审（组织 CONTRIBUTING 要求至少 1 人 Review 通过）。PR #4 的守卫内容已被这次合并覆盖；
+PR #5 的提交早已是 #6 的祖先。

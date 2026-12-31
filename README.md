@@ -34,7 +34,7 @@
 | `apps/nav_trace.cpp` | 逐帧诊断：位姿/指令/净空/状态，可导 CSV、可只看卡住段 | — |
 | `apps/nav_plot.cpp` | 把 `nav_trace` 的 CSV 画到地图上，输出 PPM：单条按速度染色，多条按顺序配色（`--csv` 可给多次） | — |
 | `apps/nav_fuzz.cpp` | **随机压测**：固定种子撒 N 组起终点，统计到达率 / 压墙帧 / 里程 / 最小净空；PR 里的数字靠它复现 | — |
-| `ros/nav_node.cpp` | **ROS 2 适配层**（可选构建）：`map`+`odom`+`goal_pose` → `cmd_vel`；核心库仍不依赖 ROS | 见下文「ROS 2 适配层」 |
+| `ros/nav_node.{hpp,cpp}` | **ROS 2 适配层**（可选构建）：`map`+`odom`+`goal_pose` → `cmd_vel`；核心库仍不依赖 ROS | 见下文「ROS 2 适配层」 |
 | `maps/rmul_2027/` | 2027 3V3 场地图（512 × 352、0.025 m/格） | — |
 
 **未实现（后续）**：
@@ -162,7 +162,7 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 
 ### ROS 2 适配层（可选）
 
-`ros/nav_node.cpp` 把 `NavEngine` 包成一个节点。**核心库仍然不依赖 ROS**：CMake 里
+`ros/nav_node.hpp` 里的 `NavNode` 把 `NavEngine` 包成一个节点（`ros/nav_node.cpp` 是入口）。**核心库仍然不依赖 ROS**：CMake 里
 `find_package(rclcpp QUIET)` 找不到就整个目标跳过，纯 CMake 构建照常可用。
 
 | 方向 | 话题 | 类型 |
@@ -170,10 +170,15 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 | 订阅 | `map` | `nav_msgs/OccupancyGrid`（`transient_local`，晚启动也能拿到） |
 | 订阅 | `odom` | `nav_msgs/Odometry`（取位姿；**暂不接 TF 树**——定位模块还没接） |
 | 订阅 | `goal_pose` | `geometry_msgs/PoseStamped`（RViz 的 2D Goal Pose） |
+| 订阅 | `localization/state` | `diesel_localization_ros/LocalizationState`（**`pose_valid` 是放行条件**，见下） |
+| 订阅 | `dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray`（进代价图动态层） |
 | 发布 | `cmd_vel` | `geometry_msgs/Twist`（`vx`/`vy`/`omega`） |
+| 发布 | `nav/status` | `diagnostic_msgs/DiagnosticStatus`（只在"能用/不能用"翻转时一条） |
 
-参数：`params_file`、`robot_file`、`regions_file`、`control_rate`（默认 20 Hz）。
-**`control_rate` 必须在 2–100 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.cpp` 里 `dt` 的上限），
+参数：`params_file`、`robot_file`、`regions_file`、`path_topic`、`control_rate`（默认 20 Hz），以及
+`pose_timeout`（0.25 s）、`health_timeout`（0.5 s）、`goal_max_age`（0.5 s）、`map_frame`（`map`）、
+`localization_state_topic`、`dynamic_obstacles_topic`。
+**`control_rate` 必须在 2–100 Hz**：输出安全阀一次最多检查 0.50 s 的运动（`ros/nav_node.hpp` 里 `dt` 的上限），
 而一条速度指令在下一拍之前一直有效。周期比这个窗口长，多出来的那段就没人看过——
 2026-12-15 review 实测 1 Hz 时车在 0.876 s 压上侧墙（22 帧接触）。节点会在启动时拒绝范围外的值
 （`< 2 Hz`：周期超过检查窗口；`> 100 Hz`：量到的周期会被 `dt` 下限 0.01 s 拉长）。
@@ -187,6 +192,19 @@ preferred ...                     # 只想「更想走」、不许覆盖墙的�
 2026-12-18 review P1 实测旧版（判断在 `on_timer`）2 Hz 要 548–581 ms、20 Hz 要 260–280 ms 才归零，
 现在两种频率都在 250 ms 后的一个轮询周期内（回归用例 `command_guard_test`：20 Hz / 2 Hz 均为 260 ms）。
 `odom` 恢复后自动继续。
+**四条守卫**（对应 2026-12-08 集成审计 §5.2/§5.4；逻辑在核心库可单测）：
+
+1. **位姿超时**：最后一帧 `odom` 超过 `pose_timeout`（默认 250 ms，与决策侧同口径）→ 停，不再拿旧位姿闭环；
+   独立看门狗在 250 ms 后的一个轮询周期内把 `cmd_vel` 归零（见上）。odom 新鲜度按**到达时刻 + `steady_clock`**
+   判定，消息自带 stamp 不参与，避免 ROS 时钟域不一致导致误判；
+2. **`pose_valid`**：`localization/state` 的 `pose_valid=false` → **立刻**停，并按“定位失效”发一条 `nav/status` ERROR；
+   健康消息本身超过 `health_timeout` 也按不可用处理（把“失去消息”和“消息说没事”分开）；
+3. **目标帧**：`goal_pose.header.frame_id` 必须是 `map_frame`，空帧同样拒绝（错帧的线等于另一张地图的线）；
+   `stamp` 非零且超过 `goal_max_age` 也拒绝（积压/回放的目标）；`stamp=0` 只警告不拒（RViz 可能不带）；
+4. **动态障碍**：`dynamic_obstacles` 按圆刷进代价图动态层（只取几何，不解释语义）；空数组表示“这一帧没有”，
+   过期按 500 ms（`Costmap` 默认 `obstacle_timeout_ns_`）判定。
+
+找不到 `diesel_localization_ros` 时节点仍能编（只降级成“只看 odom 新鲜度”），编译输出里会写明用了哪套。
 **目标早于位姿**：`goal_pose` 先到、`odom` 后到也没关系——第一帧位姿到达时会补做挂起目标的规划。
 **到点收速**：进入 `xy_tolerance` 时若上一拍还在以高于 `max_accel*dt` 的速度跑，先按一步限幅把速度
 收下来（方向不变、过安全阀），速度降到一步之内再报到达——不会一帧从 0.375 m/s 直接清零。
@@ -208,8 +226,20 @@ source /opt/ros/humble/setup.bash && colcon build
 python3 ros/smoke_nav_node.py     # 5 秒内收到 |v| > 0.1 m/s 即 PASS
 ```
 
-> **还没接的**：TF / `diesel_localization` 的位姿（现在直接吃 `odom`）、`diesel_vision` 的动态障碍、
-> 参数动态重配。这些等上游接口定了再接，不然接口会返工。
+> **还没接的**：TF 树（位姿仍直接吃 `odom`，定位的 `pose` 只当放行条件）、
+> `diesel_vision` 的语义标签、参数动态重配。这些等上游接口定了再接，不然接口会返工。
+
+### 仿真验收脚本（手动跑，先起 `navigation_sim.launch.py`）
+
+```bash
+export NAV_WS_SETUP=~/ws/install/setup.bash    # 仿真所在工作区，默认就是它
+export NAV_NODE_BIN=install/diesel_navigation/lib/diesel_navigation/nav_node
+python3 ros/sim_acceptance.py   # A 断 odom / B 错帧 / C 正帧 / D pose_valid
+python3 ros/verify_extra.py     # ② 过期目标被拒、④ 动态障碍真的进代价图
+```
+
+> 本机踩过的坑：这台 WSL 上 Fast DDS 的**数据面**不通（discovery 能看到端点、消息收不到），
+> 换 `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` 才通；两个脚本里已经内置这个环境变量。
 
 ## 依赖
 

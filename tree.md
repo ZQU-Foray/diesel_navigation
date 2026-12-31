@@ -40,6 +40,7 @@
 │   ├── gate_align.hpp       两段式进窄区对准（对准段 + 进洞段）
 │   ├── params.hpp           参数集合 + 扁平 YAML 两级加载 + 合法性检查
 │   ├── regions.hpp          区域表：隧道 / 偏好走廊（可覆盖原图致死格）
+│   ├── nav_guards.hpp       位姿/目标守卫：odom 超时、pose_valid、健康超时、帧名/时间戳
 │   └── command_guard.hpp    指令失效守卫：指令刷新 deadline + odom 断流（看门狗与主循环共用）
 ├── src/
 │   ├── grid_map.cpp         栅格地图：PGM 读入 + YAML 元数据 + 坐标换算
@@ -48,6 +49,7 @@
 │   ├── pursuit_controller.cpp  纯追踪控制（全向、限幅、曲率与到点降速）
 │   ├── nav_engine.cpp       主循环 + 安全层膨胀 + 起终点兜底 + 安全自检 + 窄区接管
 │   ├── gate_align.cpp       两段式对准控制律（切段、限幅、贴墙降速）
+│   ├── nav_guards.cpp       位姿/目标守卫实现（PoseGuard / GoalGuard）
 │   ├── params.cpp           扁平 YAML 解析：未知键报错、数值校验、文件:行 定位
 │   └── regions.cpp          区域表解析与应用：tunnel 可覆盖墙，preferred 不行
 ├── apps/
@@ -58,11 +60,14 @@
 │   ├── nav_align_fuzz.cpp   窄区对准压测（feat/narrow-zone / PR #5）
 │   └── nav_region_fuzz.cpp  全图随机压测 + 撞墙热力（feat/narrow-zone / PR #5）
 ├── ros/
-│   ├── nav_node.cpp         ROS 2 适配层（可选构建）：map + odom + goal_pose → cmd_vel
+│   ├── nav_node.hpp         ROS 2 适配层的节点类（进程内集成测试也用它）
+│   ├── nav_node.cpp         ROS 2 适配层入口（可选构建）：map + odom + goal_pose → cmd_vel
+│   ├── nav_node_acceptance_test.cpp  进程内集成验收（帧拒收/断流归零/pose_valid 放行）
 │   └── smoke_nav_node.py    手动集成冒烟（rclpy；发地图+位姿+目标，看 cmd_vel 是否非零）
 ├── test/                    独立可执行测试（不依赖测试框架）
 │   ├── grid_map_test.cpp    地图读入与坐标换算
 │   ├── costmap_test.cpp     代价图分层、膨胀幂等、过期障碍、细窄禁行带
+│   ├── nav_guards_test.cpp  位姿守卫/目标守卫（超时、pose_valid、帧名、时间戳）
 │   ├── astar_planner_test.cpp  A* 用例（含隧道偏好）
 │   ├── pursuit_controller_test.cpp  控制器用例
 │   ├── nav_engine_test.cpp  主循环：到点、拒收致死目标、重规划、NaN/dt 边界、窄区接管
