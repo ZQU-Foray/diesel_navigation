@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -292,6 +293,231 @@ void test_bbox_clipping_keeps_edges() {
     check(costmap.cost_at(ix, iy) == diesel::nav::kCostLethal, "bbox: clipped polygon still marks");
 }
 
+/// 清空动态障碍不能把已经算好的静态膨胀一起擦掉（2026-12-14 review P1）。
+///
+/// 「写静态墙 → 膨胀 → stamp_obstacles({})」原来中招：`restore_base()` 回到的是**膨胀前**，
+/// 相邻两格从 255/75 掉回自由 1。
+void test_clear_obstacles_keeps_static_inflation() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "inflate-keep: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    m.set_cost(20, 30, diesel::nav::kCostLethal);
+    m.inflate(0.15, 0.40, 3.0);
+    const uint8_t wall = m.cost_at(20, 30);
+    const uint8_t near = m.cost_at(22, 30);
+    const uint8_t far = m.cost_at(25, 30);
+    check(wall == diesel::nav::kCostLethal, "inflate-keep: 墙格是致死");
+    check(near == diesel::nav::kCostLethal, "inflate-keep: 内切半径内也是致死（前提）");
+    check(far > 0 && far < diesel::nav::kCostLethal, "inflate-keep: 衰减带非零（前提）");
+
+    m.stamp_obstacles({});
+    check(m.cost_at(20, 30) == wall, "inflate-keep: 清空后墙格还在");
+    check(m.cost_at(22, 30) == near, "inflate-keep: 清空后膨胀带没被擦掉");
+    check(m.cost_at(25, 30) == far, "inflate-keep: 远端膨胀没变");
+
+    // 再有动态障碍时也不能把膨胀擦掉
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{3.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = 0;
+    m.stamp_obstacles({obstacle});
+    check(m.cost_at(22, 30) == near, "inflate-keep: 盖章时膨胀仍在");
+    m.stamp_obstacles({});
+    check(m.cost_at(22, 30) == near, "inflate-keep: 再清一次膨胀仍在");
+}
+
+/// 用 `force_cost()` 填出来的图，动态障碍也要能清掉（2026-12-14 review P1）。
+///
+/// 这种图 `base_costs_` 从来没建过，旧实现 `restore_base()` 是空操作，
+/// 障碍 A、移到 B、再清空后 A、B 两处都还是 255。
+void test_force_filled_map_clears_obstacles() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "force-fill: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.force_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    int ax = 0;
+    int ay = 0;
+    int bx = 0;
+    int by = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+    m.world_to_grid(diesel::nav::Vec2{3.025, 1.525}, &bx, &by);
+
+    diesel::nav::DynamicObstacle a;
+    a.center = diesel::nav::Vec2{2.025, 1.525};
+    a.radius = 0.1;
+    a.stamp_ns = 0;
+    diesel::nav::DynamicObstacle b;
+    b.center = diesel::nav::Vec2{3.025, 1.525};
+    b.radius = 0.1;
+    b.stamp_ns = 0;
+    m.stamp_obstacles({a});
+    check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "force-fill: A 写进去了");
+    m.stamp_obstacles({b});
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "force-fill: 换 B 后 A 被清掉");
+    check(m.cost_at(bx, by) == diesel::nav::kCostLethal, "force-fill: B 写进去了");
+    m.stamp_obstacles({});
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "force-fill: 清空后 A 是自由的");
+    check(m.cost_at(bx, by) != diesel::nav::kCostLethal, "force-fill: 清空后 B 是自由的");
+}
+
+/// 盖章之后、清空之前插一次层写入（set_cost / inflate / fill_polygon），旧动态格也必须被清掉
+/// 且静态墙与膨胀代价保留（2026-12-15 review P1）。
+///
+/// 失败场景：只用 `force_cost()` 填的图没有 `base_costs_`，层写入开头的 `restore_base()`
+/// 是空操作，动态障碍被 `save_base()` 烤进新基线，之后清空清不掉（那格一直 255）。
+void test_layer_write_after_obstacles_clears_stale_cells() {
+    for (int mode = 0; mode < 3; ++mode) {
+        diesel::nav::Costmap m;
+        std::string error;
+        check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "stale: init");
+        for (int iy = 0; iy < 60; ++iy) {
+            for (int ix = 0; ix < 100; ++ix) {
+                m.force_cost(ix, iy, diesel::nav::kCostFree);
+            }
+        }
+        for (int iy = 0; iy < 60; ++iy) {
+            m.force_cost(20, iy, diesel::nav::kCostLethal); // 静态墙（force_cost 填图，无 base）
+        }
+        int ax = 0;
+        int ay = 0;
+        m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+        diesel::nav::DynamicObstacle obstacle;
+        obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+        obstacle.radius = 0.1;
+        obstacle.stamp_ns = 0;
+        m.stamp_obstacles({obstacle});
+        check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "stale: 障碍写进去了");
+
+        uint8_t band_before = 0;
+        if (mode == 0) {
+            m.set_cost(60, 30, diesel::nav::kCostLethal);
+        } else if (mode == 1) {
+            m.inflate(0.10, 0.30, 3.0);
+            band_before = m.cost_at(25, 30); // 衰减带里的一格
+            check(band_before > 0 && band_before < diesel::nav::kCostLethal,
+                  "stale: inflate 应该产生衰减带（前提）");
+        } else {
+            m.fill_polygon({{4.0, 0.0}, {4.2, 0.0}, {4.2, 2.0}, {4.0, 2.0}});
+        }
+
+        m.stamp_obstacles({});
+        check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "stale: 旧动态格被清掉");
+        check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "stale: 静态墙还在");
+        if (mode == 1) {
+            check(m.cost_at(25, 30) == band_before, "stale: 膨胀代价保留");
+        }
+    }
+}
+
+/// 整层批量写入：等价于逐格 set_cost，但只做一次快照。
+///
+/// 逐格 set_cost 每次都会复制整张图（O(N)），512×352 整图要 0.918 s——节点地图更新
+/// 会因此堵住控制循环 0.81–0.90 s（2026-12-15 review 实测）。
+void test_set_layer_bulk_write() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "set-layer: init");
+    std::vector<uint8_t> values(100u * 60u, diesel::nav::kCostFree);
+    values[static_cast<size_t>(30) * 100u + 20u] = diesel::nav::kCostLethal;
+    const uint64_t before = m.content_version();
+    m.set_layer(values);
+    check(m.content_version() != before, "set-layer: 版本要变");
+    check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "set-layer: 墙写进去了");
+    check(m.cost_at(0, 0) == diesel::nav::kCostFree, "set-layer: 其它格是自由的");
+
+    // 底图快照要跟着更新：之后 inflate 应从这层重算
+    m.inflate(0.10, 0.30, 3.0);
+    check(m.cost_at(21, 30) == diesel::nav::kCostLethal, "set-layer: 内切半径内膨胀成致死");
+
+    // 大小不对：什么都不改
+    std::vector<uint8_t> bad(10u, diesel::nav::kCostLethal);
+    const uint64_t before_bad = m.content_version();
+    m.set_layer(bad);
+    check(m.content_version() == before_bad, "set-layer: 大小不符被忽略");
+    check(m.cost_at(20, 30) == diesel::nav::kCostLethal, "set-layer: 忽略后内容不变");
+}
+
+/// 动态障碍要能跟静态墙区分开（`dynamic_cell`）：
+/// 区域表 force_open 只许打开静态墙，不许把动态障碍一起抹掉（review P0 后半）。
+void test_dynamic_cell_marks_only_dynamic_layer() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "dyncell: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    for (int iy = 0; iy < 60; ++iy) {
+        m.set_cost(20, iy, diesel::nav::kCostLethal); // 静态墙
+    }
+    check(!m.dynamic_cell(20, 30), "dyncell: 静态墙不是动态格");
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = 0;
+    m.stamp_obstacles({obstacle});
+    int ox = 0;
+    int oy = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ox, &oy);
+    check(m.dynamic_cell(ox, oy), "dyncell: 障碍所在格是动态格");
+    check(!m.dynamic_cell(20, 30), "dyncell: 静态墙仍然不是动态格");
+    m.stamp_obstacles({});
+    check(!m.dynamic_cell(ox, oy), "dyncell: 清空后回到静态层");
+}
+
+/// 障碍过期要用调用方给的时刻（ROS 时钟域）判断，而不是本进程系统时钟。
+/// `/clock` 仿真下 header.stamp 是仿真时间，和 system_clock 不是一个域（interfaces#20
+/// 对齐里自曝）。
+void test_obstacle_expiry_uses_given_now() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(m.init(100, 60, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "clk: init");
+    for (int iy = 0; iy < 60; ++iy) {
+        for (int ix = 0; ix < 100; ++ix) {
+            m.set_cost(ix, iy, diesel::nav::kCostFree);
+        }
+    }
+    int ax = 0;
+    int ay = 0;
+    m.world_to_grid(diesel::nav::Vec2{2.025, 1.525}, &ax, &ay);
+    const int64_t t0 = 1'000'000'000'000LL; // 任意 ROS 时钟时刻（不是系统时钟的 epoch）
+    diesel::nav::DynamicObstacle obstacle;
+    obstacle.center = diesel::nav::Vec2{2.025, 1.525};
+    obstacle.radius = 0.1;
+    obstacle.stamp_ns = t0;
+    m.stamp_obstacles({obstacle}, t0 + 100'000'000); // 100 ms 前 → 新鲜
+    check(m.cost_at(ax, ay) == diesel::nav::kCostLethal, "clk: 新鲜的障碍要盖章");
+    m.stamp_obstacles({obstacle}, t0 + 600'000'000); // 600 ms > 默认 TTL 500 ms → 过期
+    check(m.cost_at(ax, ay) != diesel::nav::kCostLethal, "clk: 过期障碍不算（按给定时钟）");
+}
+
+/// 地图几何要是非有限值：NaN 分辨率能过原来的 `<= 0` 检查（NaN 比较为假），
+/// 之后所有 world→grid 换算都成 NaN，引擎每一步都会"看不见墙"。init 必须拒。
+void test_init_rejects_non_finite_geometry() {
+    diesel::nav::Costmap m;
+    std::string error;
+    check(!m.init(10, 10, std::nan(""), diesel::nav::Vec2{0.0, 0.0}, &error),
+          "init: NaN resolution rejected");
+    check(!m.init(10, 10, std::numeric_limits<double>::infinity(), diesel::nav::Vec2{0.0, 0.0},
+                  &error),
+          "init: inf resolution rejected");
+    check(!m.init(10, 10, 0.05, diesel::nav::Vec2{std::nan(""), 0.0}, &error),
+          "init: NaN origin.x rejected");
+    check(!m.init(10, 10, 0.05, diesel::nav::Vec2{0.0, std::nan("")}, &error),
+          "init: NaN origin.y rejected");
+    check(m.init(10, 10, 0.05, diesel::nav::Vec2{0.0, 0.0}, &error), "init: normal geometry ok");
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +532,13 @@ int main() {
     test_stale_obstacles_expire();
     test_narrow_polygon_is_rasterized();
     test_bbox_clipping_keeps_edges();
+    test_clear_obstacles_keeps_static_inflation();
+    test_force_filled_map_clears_obstacles();
+    test_layer_write_after_obstacles_clears_stale_cells();
+    test_set_layer_bulk_write();
+    test_dynamic_cell_marks_only_dynamic_layer();
+    test_obstacle_expiry_uses_given_now();
+    test_init_rejects_non_finite_geometry();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED\n");

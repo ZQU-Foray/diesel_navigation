@@ -302,9 +302,34 @@ void test_repeat_plan_is_stable() {
     check(same, "stable: repeated plan gives identical path");
 }
 
+/// `kCostReserved`（254）不是"贵一点"，是不可通行：`costmap_view.hpp` 与引擎的方壳/净空
+/// 都把它当障碍。A* 原来只在 step_weight 里按"膨胀衰减"折算（权重 1+cost_weight）→ 规划穿、
+/// 执行挡（2026-12-27 自查）。现在 A* 的邻居 / 斜穿 / 起终点 / 方壳检查都挡 254。
+void test_reserved_cells_block_path() {
+    diesel::nav::Costmap map = make_free_map();
+    for (int iy = 0; iy < kH; ++iy) {
+        map.set_cost(40, iy, diesel::nav::kCostReserved);
+    }
+    diesel::nav::AstarPlanner planner;
+    diesel::nav::Path path;
+    const auto error =
+        planner.plan(map, diesel::nav::Pose2{0.5, 1.0, 0.0}, diesel::nav::Pose2{3.5, 1.0, 0.0},
+                     diesel::nav::PlanningOptions{}, &path);
+    check(error != diesel::nav::NavError::kNone, "reserved: wall of 254 blocks the path");
+
+    diesel::nav::Costmap goal_map = make_free_map();
+    goal_map.set_cost(60, 20, diesel::nav::kCostReserved);
+    diesel::nav::Path unused;
+    check(planner.plan(goal_map, diesel::nav::Pose2{0.5, 1.0, 0.0},
+                       diesel::nav::Pose2{3.0, 1.0, 0.0}, diesel::nav::PlanningOptions{},
+                       &unused) == diesel::nav::NavError::kGoalInLethal,
+          "reserved: goal in 254 rejected");
+}
+
 } // namespace
 
 int main() {
+    test_reserved_cells_block_path();
     test_repeat_plan_is_stable();
     test_straight_line();
     test_l_shape();

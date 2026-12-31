@@ -15,6 +15,7 @@
 #include "diesel/nav/costmap.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -29,6 +30,15 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+/// 实例号发号器：让两张不同的 `Costmap` 的 `content_version()` 永不相等。
+///
+/// 为什么需要：低 32 位只是写入次数，两张不同的图各写 6000 次会得到同一个值，
+/// 引擎据此以为"地图没变"，沿用旧安全图（2026-12-13 review P0 实测重 6 帧）。
+uint64_t next_instance_id() {
+    static std::atomic<uint64_t> counter{0};
+    return counter.fetch_add(1) + 1;
 }
 
 /// 膨胀层能写的最大代价：比"致死"低一档，避免把衰减路径当成硬障碍。
@@ -81,9 +91,15 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
         }
         return false;
     }
-    if (resolution <= 0.0) {
+    if (!(resolution > 0.0) || !std::isfinite(resolution)) {
         if (error) {
-            *error = "costmap resolution must be positive";
+            *error = "costmap resolution must be a finite positive number";
+        }
+        return false;
+    }
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) {
+        if (error) {
+            *error = "costmap origin must be finite";
         }
         return false;
     }
@@ -95,10 +111,50 @@ bool Costmap::init(int width, int height, double resolution, const Vec2& origin,
     base_costs_.clear();
     has_base_ = false;
     stamp_ns_ = now_ns();
+    // 内容版本 = (实例号 << 32) | 写入次数。
+    // 低 32 位只管写入次数，两张**不同**的图各写 6000 次会撞成同一个值，
+    // 引擎据此会以为"地图没变"、沿用旧安全图（2026-12-13 review P0）。实例号把它们分开。
+    content_version_ = next_instance_id() << 32;
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
     return true;
 }
 
+Costmap::Costmap(const Costmap& other)
+    : obstacle_free_costs_(other.obstacle_free_costs_),
+      has_obstacle_free_(other.has_obstacle_free_), dynamic_mask_(other.dynamic_mask_),
+      resolution_(other.resolution_), origin_(other.origin_), width_(other.width_),
+      height_(other.height_), costs_(other.costs_), base_costs_(other.base_costs_),
+      has_base_(other.has_base_), stamp_ns_(other.stamp_ns_),
+      // 副本是**新的身份**：原件和副本各写 300 次会得到同一个写入次数，
+      // 若沿用同一实例号，两张分叉后的图版本号仍会相同、引擎漏掉变化
+      // （2026-12-14 review P0）。
+      content_version_(next_instance_id() << 32), obstacle_timeout_ns_(other.obstacle_timeout_ns_) {
+}
+
+Costmap& Costmap::operator=(const Costmap& other) {
+    if (this == &other) {
+        return *this;
+    }
+    resolution_ = other.resolution_;
+    origin_ = other.origin_;
+    width_ = other.width_;
+    height_ = other.height_;
+    costs_ = other.costs_;
+    base_costs_ = other.base_costs_;
+    has_base_ = other.has_base_;
+    obstacle_free_costs_ = other.obstacle_free_costs_;
+    has_obstacle_free_ = other.has_obstacle_free_;
+    dynamic_mask_ = other.dynamic_mask_;
+    stamp_ns_ = other.stamp_ns_;
+    content_version_ = next_instance_id() << 32;
+    obstacle_timeout_ns_ = other.obstacle_timeout_ns_;
+    return *this;
+}
+
 bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error) {
+    drop_dynamic_layer();
     restore_base();
     if (width_ <= 0 || height_ <= 0) {
         if (error) {
@@ -132,15 +188,20 @@ bool Costmap::set_static_layer(const CostmapView& static_map, std::string* error
         }
     }
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
     stamp_ns_ = now_ns(); // 校验全部通过、数据也写完了，才推进版本号
+    ++content_version_;
     return true;
 }
 
 void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
     stamp_ns_ = now_ns();
+    ++content_version_;
     if (polygon.size() < 3) {
         return;
     }
+    drop_dynamic_layer();
     restore_base();
     // 格子化会把"比一格还窄"的带整条漏掉：只判格心在不在于多边形内，2 cm 的禁行线会
     // 一条都不中（审计「fill_polygon 细窄带」）。所以再补一条：格心到任一边的距离
@@ -177,6 +238,8 @@ void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
     }
     if (ix1 < ix0 || iy1 < iy0) {
         save_base();
+        has_obstacle_free_ = false;
+        obstacle_free_costs_.clear();
         return;
     }
 
@@ -204,6 +267,8 @@ void Costmap::fill_polygon(const std::vector<Vec2>& polygon, uint8_t cost) {
         }
     }
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
 }
 
 void Costmap::restore_base() {
@@ -217,12 +282,23 @@ void Costmap::save_base() {
     has_base_ = true;
 }
 
+void Costmap::drop_dynamic_layer() {
+    if (has_obstacle_free_ && obstacle_free_costs_.size() == costs_.size()) {
+        costs_ = obstacle_free_costs_;
+    }
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
+}
+
 void Costmap::inflate(double inscribed_radius, double inflation_radius, double cost_scaling) {
     stamp_ns_ = now_ns();
+    ++content_version_;
     if (width_ <= 0 || height_ <= 0 || inflation_radius <= 0.0) {
         return;
     }
     // 幂等：每次都从"膨胀前"的数据重算，连调多次结果不变（审计 CM-1）。
+    drop_dynamic_layer();
     restore_base();
     const double inscribed = std::max(0.0, std::min(inscribed_radius, inflation_radius));
     const double decay_span = inflation_radius - inscribed;
@@ -302,33 +378,48 @@ void Costmap::inflate(double inscribed_radius, double inflation_radius, double c
             static_cast<double>(kMaxInflatedCost) * std::exp(-std::max(0.01, cost_scaling) * ratio);
         costs_[i] = static_cast<uint8_t>(std::max(1.0, std::min<double>(kMaxInflatedCost, scaled)));
     }
+    // 膨胀之后这张图才是新的"无动态障碍底图"；之前它只是"膨胀前"快照。
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
 }
 
 void Costmap::set_obstacle_timeout_ns(int64_t timeout_ns) {
     obstacle_timeout_ns_ = timeout_ns;
 }
 
-void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
-    stamp_ns_ = now_ns();
-    if (obstacles.empty()) {
+void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles, int64_t now) {
+    stamp_ns_ = (now > 0) ? now : now_ns();
+    ++content_version_;
+    if (width_ <= 0 || height_ <= 0) {
         return;
     }
-    restore_base();
+    // 动态层是**临时覆盖**，不是新基线：每次先回到"没有动态障碍"的那一层，再按本次列表重盖。
+    //
+    // 回到哪一层？**不是** `restore_base()`——那是"膨胀前"，会把已经算好的静态膨胀一起抹掉
+    // （2026-12-14 review P1：写墙→膨胀→`stamp_obstacles({})` 后相邻膨胀格 255/75 → 1）。
+    // 用的是 `obstacle_free_costs_`：当前这张图**去掉动态障碍**的样子。
+    // 头一次盖章时它等于当时的 `costs_`（所以 `force_cost` 填出来的图也能正确清掉障碍：
+    // 那种图根本没有 `base_costs_`，`restore_base()` 是空操作，障碍就永远留在图上）。
+    if (!has_obstacle_free_) {
+        obstacle_free_costs_ = costs_;
+        has_obstacle_free_ = true;
+    }
+    costs_ = obstacle_free_costs_;
+    dynamic_mask_.assign(costs_.size(), 0);
 
     // 过期障碍按"不存在"处理：人走了、影子还留在图上比没有更坏（审计 CM-3）。
-    const int64_t now = stamp_ns_;
+    const int64_t expire_at = stamp_ns_;
     std::vector<DynamicObstacle> fresh;
     fresh.reserve(obstacles.size());
     for (const auto& obstacle : obstacles) {
         if (obstacle_timeout_ns_ > 0 && obstacle.stamp_ns > 0 &&
-            now - obstacle.stamp_ns > obstacle_timeout_ns_) {
+            expire_at - obstacle.stamp_ns > obstacle_timeout_ns_) {
             continue;
         }
         fresh.push_back(obstacle);
     }
     if (fresh.empty()) {
-        save_base();
-        return;
+        return; // 已经回到干净层
     }
 
     // 每个障碍只扫自己的包围盒：全图 × 全障碍是 O(W·H·N)，
@@ -362,13 +453,15 @@ void Costmap::stamp_obstacles(const std::vector<DynamicObstacle>& obstacles) {
                 const double dx = center.x - obstacle.center.x;
                 const double dy = center.y - obstacle.center.y;
                 if (std::sqrt(dx * dx + dy * dy) <= obstacle.radius) {
-                    costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) +
-                           static_cast<size_t>(ix)] = kCostLethal;
+                    const size_t cell = static_cast<size_t>(iy) * static_cast<size_t>(width_) +
+                                        static_cast<size_t>(ix);
+                    costs_[cell] = kCostLethal;
+                    dynamic_mask_[cell] = 1;
                 }
             }
         }
     }
-    save_base();
+    // **不 save_base()**：障碍是临时层。存成基线后，后续传空集合也回不到干净状态。
 }
 
 uint8_t Costmap::cost_at(int ix, int iy) const {
@@ -376,6 +469,31 @@ uint8_t Costmap::cost_at(int ix, int iy) const {
         return kCostUnknown;
     }
     return costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)];
+}
+
+void Costmap::set_layer(const std::vector<uint8_t>& values) {
+    if (width_ <= 0 || height_ <= 0 || values.size() != costs_.size()) {
+        return;
+    }
+    costs_ = values;
+    save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+    dynamic_mask_.clear();
+    stamp_ns_ = now_ns();
+    ++content_version_;
+}
+
+bool Costmap::dynamic_cell(int ix, int iy) const {
+    if (dynamic_mask_.size() != costs_.size()) {
+        return false;
+    }
+    if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
+        return false;
+    }
+    const size_t i =
+        static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix);
+    return dynamic_mask_[i] != 0;
 }
 
 void Costmap::force_cost(int ix, int iy, uint8_t cost) {
@@ -388,15 +506,28 @@ void Costmap::force_cost(int ix, int iy, uint8_t cost) {
     if (has_base_ && base_costs_.size() == costs_.size()) {
         base_costs_[index] = cost;
     }
+    // `force_cost` 是"在已经膨胀好的图上挖洞"：它同时改快照。动态层用的是
+    // `obstacle_free_costs_`，这里也一起改，否则下次 `stamp_obstacles()` 会把这次改写回滚掉。
+    if (has_obstacle_free_ && obstacle_free_costs_.size() == costs_.size()) {
+        obstacle_free_costs_[index] = cost;
+    }
+    if (!dynamic_mask_.empty() && index < dynamic_mask_.size()) {
+        dynamic_mask_[index] = 0; // force_cost 把这一格改成别的代价 → 不再是动态障碍
+    }
+    ++content_version_;
 }
 
 void Costmap::set_cost(int ix, int iy, uint8_t cost) {
     if (ix < 0 || iy < 0 || ix >= width_ || iy >= height_) {
         return;
     }
+    drop_dynamic_layer();
     restore_base();
     costs_[static_cast<size_t>(iy) * static_cast<size_t>(width_) + static_cast<size_t>(ix)] = cost;
     save_base();
+    has_obstacle_free_ = false;
+    obstacle_free_costs_.clear();
+    ++content_version_;
 }
 
 bool Costmap::world_to_grid(const Vec2& world, int* ix, int* iy) const {

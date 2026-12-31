@@ -1,0 +1,9 @@
+# 统一行尾：仓库里一律 LF，检出到 Windows 也不要变成 CRLF。
+# 起因（2026-12-09）：工作区被外部工具整体改写成 CRLF，git status 显示 28 个文件「已修改」，
+# 但 `git diff --ignore-cr-at-eol` 为空——内容没变，全是行尾，`git add -A` 会整仓炸开。
+* text=auto eol=lf
+
+# 二进制资产不参与转换
+*.pgm binary
+*.png binary
+*.svg binary
