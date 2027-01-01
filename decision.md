@@ -1055,3 +1055,29 @@ NaN/Inf 尺寸会落回 0.1 m 或刷满全图，负尺寸被当成 0.1 m，极�
 
 复验：纯 CMake `ctest` **12/12**；ROS + 定位包 `ctest` **13/13**（`nav_node_acceptance_test` 15.11 s，B/C/A/D/E/F/G/H/I 全 PASS）；
 CI 模式（无定位包）0 警告、12/12。README 同步。
+
+## 2027-01-01 哨兵下位机暂不用 chassis_wz：关窄区对准、到点对朝向，限速对齐 0.5 m/s
+
+Context: 电控联调反馈（RoboLink v0.2 `CONTROL_SNAPSHOT`，虚拟接口）：下位机当前只吃
+`chassis_vx` / `chassis_vy`，**不用 `chassis_wz`**，且合速度会被限到 0.5 m/s。导航侧
+`rmul_2027.yaml` 原来开着 `engine.gate_align`，`shared.yaml` 的 `pursuit.max_linear` 是
+2.5 m/s；`gate_align` 与 `pursuit.align_heading_at_goal` 都会输出 ω（`pursuit_controller.cpp`
+的全向纯追踪分支只出 `vx` / `vy`，`omega` 为 0；Stanley / 差速 / 起步转向在哨兵上都关着）。
+
+Decision:
+1. `engine.gate_align` 哨兵档 `true → false`：窄区两段式对准靠 ω 摆正，下位机不用 wz 时
+   它只会发出被忽略的转向指令；先回到普通 A* + 纯追踪（直穿隧道），等电控接上 `chassis_wz`
+   并验证后再开回。共享默认本来就是 false，M4.6 的实现与 1000 组 A/B 数字保留。
+2. `pursuit.align_heading_at_goal: false` 写进 `rmul_2027.yaml`（`shared.yaml` 已是 false）：
+   到点对朝向同样靠 ω，先显式关闭，避免以后有人调 shared 默认时把哨兵带进去。
+3. `pursuit.max_linear: 0.5`（原 shared 2.5）：电控 2027-01-01 确认哨兵底盘
+   `maximum_speed_mps = 0.50`（`foray_mcu/config/profiles/sentry_chassis_dm_mc01/params.hpp`）。
+   `pursuit.max_linear` 在 `pursuit_controller.cpp` 第 6 步按**合速度矢量模长**限幅
+   （`hypot(vx,vy) ≤ max_linear`），所以「合速度 0.5」直接对齐。加速度 `max_accel` 未动
+   （仍是 shared 的 6.0 m/s²，实车标定另做）；到点减速最低速度 `min_approach_speed` 0.3 不变。
+4. 导航侧不按「被忽略的 ω」做预演差异：关掉上面两项后 ω 恒为 0，安全阀与跟踪模型一致。
+   下位机的 0.5 m/s 限幅只是兜底，导航自己已经不超过它。
+
+Verification: 改动仅 `config/rmul_2027.yaml`；用新配置重跑 `params_test`（含读取仓库配置）与
+`nav_engine_test` 全过（`nav-integrate-ros` 的既有构建，配置从工作树读取）。未重跑 ROS 节点
+与仿真端到端（本次未改代码；真车 ω 行为等电控接上后一并复测）。

@@ -77,4 +77,17 @@ pursuit.reduction_ratio_at_high_curvature: 0.40
 # 切进洞口——规划能过、执行过不去。
 # 1000 组随机任务（种子 2027）：关 80.8% / 147 帧压墙 → 开 100.0% / 154 帧（+192 个到达、0 个丢失）。
 # （原始基线——方壳按边方向判、单档 3 cm——是 76.7% / 818 帧。）
-engine.gate_align: true
+#
+# 2027-01-01 电控联调：下位机（RoboLink CONTROL_SNAPSHOT）当前**不用 chassis_wz**（只吃
+# chassis_vx/vy，合速度限到 0.5 m/s），车体不自转；依赖 ω 的两个特性先在哨兵上关掉：
+# 窄区对准（本项）与到点对朝向（pursuit.align_heading_at_goal）。等电控接上 chassis_wz
+# 再开回来。全向纯追踪分支本身不输出 ω（只平移），关掉这两项后 nav 的 ω 恒为 0。
+engine.gate_align: false
+
+# 平移速度上限与下位机对齐：哨兵底盘 maximum_speed_mps = 0.50（电控 2027-01-01 确认
+# 「合速度会被限到 0.5 m/s」；foray_mcu/config/profiles/sentry_chassis_dm_mc01/params.hpp）。
+# 导航按 2.5 m/s 规划却在下位机被砍到 0.5，跟踪会失真；这里直接按 0.5 限。
+# pursuit.max_linear 限的是**合速度矢量模长**（pursuit_controller.cpp 幅值限幅），不是单轴。
+pursuit.max_linear: 0.5
+# 到点对朝向同样依赖 ω（chassis_wz），下位机不用 → 先在哨兵上显式关闭。
+pursuit.align_heading_at_goal: false

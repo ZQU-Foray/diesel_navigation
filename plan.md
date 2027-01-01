@@ -27,6 +27,11 @@
 - [ ] **M6 端到端**：2027 3V3 地图上跑通「补给区 → 中央控制区」、路径可视化。
   **离线压测已做**（随机起终点全到达、前后对比图见 `docs/figures/`）；
   **轨迹出图已做**（`nav_plot`，2026-11-10）；但**任务级端到端（按区域起终点跑完整任务）仍未做**
+- [x] **2027-01-01 电控联调（哨兵下位机暂不用 `chassis_wz`）**：`rmul_2027.yaml` 关
+      窄区对准（`engine.gate_align: false`）、显式关到点对朝向（`pursuit.align_heading_at_goal: false`）、
+      平移限速对齐下位机 0.5 m/s（`pursuit.max_linear: 0.5`，限的是合速度模长）。
+      全向纯追踪本身不输出 ω，关掉两项后 nav 的 ω 恒为 0；接上 `chassis_wz` 后再开回并复测。
+      `params_test` / `nav_engine_test` 用新配置重跑通过。见 `decision.md` 2027-01-01。
 
 - [x] **ROS 2 适配层（2026-11-10）**：`ros/nav_node.cpp`（**可选构建**：找不到 rclcpp 就跳过，
       核心库仍只依赖标准库）。订阅 `map` / `odom` / `goal_pose`，发布 `cmd_vel`；
